@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Edit link · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("draft", me.can_edit()) %}{% endcall %}
+<h1>Edit link</h1>
+
+{% if let Some(err) = error %}<p class="notice error">{{ err }}</p>{% endif %}
+
+<form method="post" action="{{ action }}" class="card stack">
+  {% if url_fixed %}
+  <p>URL <a href="{{ form.url }}" target="_blank" rel="noopener noreferrer">{{ form.url }}</a><br>
+  <span class="muted small">From a contributor's PR, already cleaned up. It can't change here: PRs are matched by it. Your edits replace what the PR says in the export and the section PR.</span></p>
+  {% else %}
+  <label>URL
+    <input type="url" name="url" value="{{ form.url }}" required>
+    <span class="muted small">Changing it to a different link clears this link's votes, so it gets voted on again.</span>
+  </label>
+  {% endif %}
+
+  <label>Title
+    <input type="text" name="title" value="{{ form.title }}" required autofocus>
+  </label>
+
+  {% call m::link_fields(form, "") %}{% endcall %}
+
+  <div class="actions">
+    <button type="submit" class="button">Save</button>
+    <a href="{{ back }}">Cancel</a>
+  </div>
+</form>
+{% endblock %}

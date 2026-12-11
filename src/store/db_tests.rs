@@ -1,0 +1,588 @@
+//! Runs the store's own SQL against a real Postgres, inside a transaction that's always rolled
+//! back. Skipped unless TWIX_TEST_DATABASE_URL is set; `just test-db` points it at the local
+//! Docker database.
+
+use chrono::TimeZone;
+use diesel_async::{AsyncConnection, RunQueryDsl};
+
+use super::*;
+use crate::db::Role;
+use crate::schema::{pr_link_ratings, pr_links, ratings, users};
+
+/// A connection inside a test transaction; None when no test database is configured.
+async fn test_conn() -> Option<AsyncPgConnection> {
+    static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    let url = std::env::var("TWIX_TEST_DATABASE_URL").ok()?;
+    // Tests run in parallel; migrating twice at once would race.
+    MIGRATED
+        .get_or_init(|| async {
+            crate::db::init(&url).await.expect("migrations");
+        })
+        .await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    conn.begin_test_transaction().await.unwrap();
+    Some(conn)
+}
+
+async fn editor(conn: &mut Conn, login: &str, role: Role) -> i32 {
+    diesel::insert_into(users::table)
+        .values((users::github_login.eq(login), users::role.eq(role)))
+        .returning(users::id)
+        .get_result(conn)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn votes_closes_and_edits_against_postgres() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+
+    let ed = editor(conn, "zz-editor", Role::Editor).await;
+    let reader = editor(conn, "zz-reader", Role::Reader).await;
+    let draft = upsert_issue(
+        conn,
+        "9999-12-31-zz.md",
+        Some(99_999),
+        chrono::NaiveDate::MAX,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(current_draft(conn).await.unwrap().unwrap().id, draft);
+
+    // An open PR proposing one link, voted on by an editor and a reader.
+    upsert_pr_links(
+        conn,
+        &[NewPrLink {
+            pr_number: 999_999,
+            pr_title: "Add a link".into(),
+            pr_author: "someone".into(),
+            pr_created_at: chrono::Utc::now(),
+            url: "https://zz.example/post".into(),
+            url_key: "zz.example/post".into(),
+            domain: "zz.example".into(),
+            title: "A post".into(),
+            category: "Observations/Thoughts".into(),
+            tags: String::new(),
+            author_github: None,
+            draft_file: None,
+            commit_oid: None,
+        }],
+    )
+    .await
+    .unwrap();
+    let link: i32 = pr_links::table
+        .filter(pr_links::pr_number.eq(999_999))
+        .select(pr_links::id)
+        .first(conn)
+        .await
+        .unwrap();
+    toggle_vote(conn, VoteOn::PrLink(link), ed, Verdict::Accepted)
+        .await
+        .unwrap();
+    // Readers can't vote through the app; insert directly to check it's ignored.
+    diesel::insert_into(pr_link_ratings::table)
+        .values((
+            pr_link_ratings::pr_link_id.eq(link),
+            pr_link_ratings::editor_id.eq(reader),
+            pr_link_ratings::verdict.eq(Verdict::Denied),
+        ))
+        .execute(conn)
+        .await
+        .unwrap();
+    let open = open_pr_links(conn, ed).await.unwrap();
+    let row = open.iter().find(|r| r.id == link).unwrap();
+    assert_eq!(row.accepted_by.as_deref(), Some("zz-editor"));
+    assert_eq!(row.denied_by, None, "a reader's vote must not count");
+
+    // Accepted close: the link joins the draft with the editor's vote, not the reader's.
+    assert_eq!(
+        add_closed_pr_links(conn, 999_999, ed).await.unwrap(),
+        Some(1)
+    );
+    let items = draft_items(conn, draft, ed).await.unwrap();
+    let [item] = &items[..] else {
+        panic!("{items:?}")
+    };
+    assert_eq!(item.submitted_by.as_deref(), Some("zz-editor"));
+    assert_eq!(item.accepted_by.as_deref(), Some("zz-editor"));
+    assert_eq!(item.denied_by, None);
+    assert_eq!(item.mine, Some(Verdict::Accepted));
+    // Twice is a no-op.
+    assert_eq!(
+        add_closed_pr_links(conn, 999_999, ed).await.unwrap(),
+        Some(0)
+    );
+
+    // Voting the same way again clears the vote.
+    toggle_vote(conn, VoteOn::Item(item.id), ed, Verdict::Accepted)
+        .await
+        .unwrap();
+    assert_eq!(draft_items(conn, draft, ed).await.unwrap()[0].mine, None);
+
+    // A new URL drops the votes cast on the old one; the same URL keeps them.
+    toggle_vote(conn, VoteOn::Item(item.id), ed, Verdict::Accepted)
+        .await
+        .unwrap();
+    let edit = |url: &str, key: &str| ItemEdit {
+        url: url.into(),
+        url_key: key.into(),
+        domain: "zz.example".into(),
+        title: "Renamed".into(),
+        category: "Observations/Thoughts".into(),
+        tags: String::new(),
+        author_github: None,
+    };
+    update_item(
+        conn,
+        item.id,
+        edit("https://zz.example/post", "zz.example/post"),
+        ed,
+    )
+    .await
+    .unwrap();
+    let votes = ratings::table.filter(ratings::item_id.eq(item.id)).count();
+    assert_eq!(votes.get_result::<i64>(conn).await.unwrap(), 1);
+    update_item(
+        conn,
+        item.id,
+        edit("https://zz.example/other", "zz.example/other"),
+        ed,
+    )
+    .await
+    .unwrap();
+    assert_eq!(votes.get_result::<i64>(conn).await.unwrap(), 0);
+
+    // The new CHECKs hold.
+    let bad = diesel::update(users::table.find(reader))
+        .set(users::deactivated_at.eq(chrono::Utc::now()))
+        .execute(conn)
+        .await;
+    assert!(
+        bad.is_err(),
+        "deactivated_at without deactivated_by must fail"
+    );
+}
+
+fn submission(pr: i32, key: &str, oid: &str, day: u32) -> NewPrSubmission {
+    NewPrSubmission {
+        url_key: key.into(),
+        url: format!("https://{key}"),
+        title: "A post".into(),
+        domain: "zz-sec.example".into(),
+        github_login: "contributor".into(),
+        pr_number: pr,
+        pr_state: PrState::Closed,
+        reason: None,
+        pr_created_at: chrono::Utc
+            .with_ymd_and_hms(2026, 12, day, 0, 0, 0)
+            .unwrap(),
+        pr_author: "contributor".into(),
+        merged_by: None,
+        bulk: false,
+        commit_oid: Some(oid.into()),
+    }
+}
+
+fn pr_link(pr: i32, key: &str, oid: &str, day: u32) -> NewPrLink {
+    NewPrLink {
+        pr_number: pr,
+        pr_title: "Links".into(),
+        pr_author: format!("author-{pr}"),
+        pr_created_at: chrono::Utc
+            .with_ymd_and_hms(2026, 12, day, 0, 0, 0)
+            .unwrap(),
+        url: format!("https://{key}"),
+        url_key: key.into(),
+        domain: "zz-sec.example".into(),
+        title: "A post".into(),
+        category: "Research".into(),
+        tags: String::new(),
+        author_github: None,
+        draft_file: None,
+        commit_oid: Some(oid.into()),
+    }
+}
+
+async fn submissions_of(conn: &mut Conn, pr: i32) -> i64 {
+    use crate::schema::pr_submissions::dsl as ps;
+    ps::pr_submissions
+        .filter(ps::pr_number.eq(pr))
+        .count()
+        .get_result(conn)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn section_prs_against_postgres() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+    let ed = editor(conn, "zz-sec-editor", Role::Editor).await;
+    let other = editor(conn, "zz-sec-other", Role::Editor).await;
+    let draft = upsert_issue(
+        conn,
+        "9999-12-30-zz-sec.md",
+        Some(99_998),
+        chrono::NaiveDate::MAX,
+        false,
+    )
+    .await
+    .unwrap();
+    let item = |key: &str| NewItem {
+        issue_id: draft,
+        url: format!("https://{key}"),
+        url_key: key.into(),
+        domain: "zz-sec.example".into(),
+        title: key.into(),
+        category: "Research".into(),
+        tags: String::new(),
+        author_github: None,
+        submitted_by: None,
+        source_key: Some(key.into()),
+    };
+    let unvoted = insert_item(conn, &item("zz-sec.example/unvoted"))
+        .await
+        .unwrap();
+    let voted = insert_item(conn, &item("zz-sec.example/voted"))
+        .await
+        .unwrap();
+    toggle_vote(conn, VoteOn::Item(voted), other, Verdict::Accepted)
+        .await
+        .unwrap();
+
+    // Batch approval: only the link nobody approved gets the editor's ✓.
+    let record = |pr, editor_id| NewSectionPr {
+        issue_id: draft,
+        pr_number: pr,
+        branch: "community-updates-99998",
+        editor_id,
+        head_sha: "abc",
+    };
+    let approved = record_section_pr(conn, &record(999_991, ed), &[unvoted, voted], &[])
+        .await
+        .unwrap();
+    assert_eq!(approved, 1);
+    let rows = draft_items(conn, draft, ed).await.unwrap();
+    let by = |id: i32| {
+        rows.iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .accepted_by
+            .clone()
+    };
+    assert_eq!(by(unvoted).as_deref(), Some("zz-sec-editor"));
+    assert_eq!(by(voted).as_deref(), Some("zz-sec-other"));
+
+    // A new section PR locks voting; closed unmerged unlocks it, updating relocks it.
+    let locks = async |conn: &mut Conn| {
+        section_pr(conn, draft)
+            .await
+            .unwrap()
+            .unwrap()
+            .locks_voting()
+    };
+    assert!(locks(conn).await);
+    set_section_pr_state(conn, 999_991, PrState::Closed)
+        .await
+        .unwrap();
+    assert!(!locks(conn).await);
+    assert!(
+        unmerged_section_prs(conn)
+            .await
+            .unwrap()
+            .contains(&(999_991, PrState::Closed))
+    );
+    record_section_pr(conn, &record(999_991, ed), &[], &[])
+        .await
+        .unwrap();
+    assert!(locks(conn).await);
+    set_section_pr_state(conn, 999_991, PrState::Merged)
+        .await
+        .unwrap();
+    assert!(locks(conn).await);
+    assert!(
+        !unmerged_section_prs(conn)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(n, _)| *n == 999_991)
+    );
+    assert_eq!(
+        vote_approvers(conn, &[unvoted, voted]).await.unwrap(),
+        [
+            (unvoted, "zz-sec-editor".to_string()),
+            (voted, "zz-sec-other".to_string())
+        ]
+        .into()
+    );
+
+    // History and the Contributors table name the ✓ voter as approver.
+    let history = history(conn, HistoryBy::Domain("zz-sec.example"), None, 10)
+        .await
+        .unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|h| h.approver.as_deref() == Some("zz-sec-editor")),
+        "{history:?}"
+    );
+    contributor_summaries(conn, Some("zz-sec"), ContributorSort::Approved, 5, 0)
+        .await
+        .unwrap();
+
+    // Upsert: the same PR keeps its opener; a new PR becomes current, the old one stays excluded.
+    assert_eq!(
+        record_section_pr(conn, &record(999_991, other), &[unvoted, voted], &[])
+            .await
+            .unwrap(),
+        0
+    );
+    let s = section_pr(conn, draft).await.unwrap().unwrap();
+    assert_eq!(
+        (s.pr_number, s.opened_by.as_str(), s.updated_by.as_str()),
+        (999_991, "zz-sec-editor", "zz-sec-other")
+    );
+    replace_pr_submissions(
+        conn,
+        Some(&[999_993]),
+        &[submission(999_993, "zz-sec.example/unvoted", "c3", 3)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(submissions_of(conn, 999_993).await, 1);
+    record_section_pr(conn, &record(999_993, other), &[], &[])
+        .await
+        .unwrap();
+    let s = section_pr(conn, draft).await.unwrap().unwrap();
+    assert_eq!(
+        (s.pr_number, s.opened_by.as_str()),
+        (999_993, "zz-sec-other")
+    );
+    assert!(is_section_pr(conn, 999_991).await.unwrap());
+    assert!(is_section_pr(conn, 999_993).await.unwrap());
+
+    // Scan exclusion: recording dropped its rows, and rescans don't bring them back.
+    assert_eq!(submissions_of(conn, 999_993).await, 0);
+    replace_pr_submissions(
+        conn,
+        Some(&[999_991, 999_992, 999_993]),
+        &[
+            submission(999_991, "zz-sec.example/unvoted", "c1", 1),
+            submission(999_992, "zz-sec.example/unvoted", "c2", 2),
+            submission(999_993, "zz-sec.example/unvoted", "c3", 3),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(submissions_of(conn, 999_993).await, 0);
+    assert_eq!(submissions_of(conn, 999_991).await, 0);
+    assert_eq!(submissions_of(conn, 999_992).await, 1);
+
+    // Sync exclusion: the section PR isn't listed as a contributor PR.
+    upsert_pr_links(
+        conn,
+        &[
+            pr_link(999_993, "zz-sec.example/unvoted", "c0", 1),
+            pr_link(999_994, "zz-sec.example/unvoted", "c1", 1),
+        ],
+    )
+    .await
+    .unwrap();
+    let listed: Vec<i32> = open_pr_links(conn, ed)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.pr_number)
+        .filter(|n| *n >= 999_990)
+        .collect();
+    assert_eq!(listed, [999_994]);
+    let open: Vec<i32> = open_prs_for_key(conn, "zz-sec.example/unvoted")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.pr_number)
+        .collect();
+    assert_eq!(open, [999_994]);
+
+    // The first proposal across both tables, never the section PR's.
+    let first = first_proposals(conn, &["zz-sec.example/unvoted".into()])
+        .await
+        .unwrap();
+    let p = &first["zz-sec.example/unvoted"];
+    assert_eq!(
+        (p.pr_number, p.login.as_str(), p.commit_oid.as_deref()),
+        (999_994, "author-999994", Some("c1"))
+    );
+
+    // Open PR links are exported unless denied; a draft item wins over a PR copy of its link.
+    upsert_pr_links(
+        conn,
+        &[
+            pr_link(999_995, "zz-sec.example/from-pr", "c5", 5),
+            pr_link(999_996, "zz-sec.example/denied-pr", "c6", 6),
+        ],
+    )
+    .await
+    .unwrap();
+    let id_of =
+        |links: &[OpenPrLink], key: &str| links.iter().find(|l| l.url_key == key).unwrap().id;
+    let open = open_pr_links(conn, ed).await.unwrap();
+    let (from_pr, denied_pr) = (
+        id_of(&open, "zz-sec.example/from-pr"),
+        id_of(&open, "zz-sec.example/denied-pr"),
+    );
+    toggle_vote(conn, VoteOn::PrLink(denied_pr), other, Verdict::Denied)
+        .await
+        .unwrap();
+    let c = crate::section_pr::collect(conn, draft, ed).await.unwrap();
+    let ours: Vec<_> = c
+        .links
+        .iter()
+        .filter(|l| l.keys[0].starts_with("zz-sec."))
+        .map(|l| (l.keys[0].as_str(), l.source))
+        .collect();
+    use crate::section_pr::Source;
+    assert_eq!(
+        ours,
+        [
+            ("zz-sec.example/unvoted", Source::Item(unvoted)),
+            ("zz-sec.example/voted", Source::Item(voted)),
+            ("zz-sec.example/from-pr", Source::PrLink(from_pr)),
+        ]
+    );
+    assert!(c.known.contains("zz-sec.example/denied-pr"));
+    assert!(c.denied >= 1);
+
+    // Opening the section PR approves unvoted PR links too.
+    assert_eq!(
+        record_section_pr(conn, &record(999_993, ed), &[], &[from_pr])
+            .await
+            .unwrap(),
+        1
+    );
+    let open = open_pr_links(conn, ed).await.unwrap();
+    let l = open.iter().find(|l| l.id == from_pr).unwrap();
+    assert_eq!(l.accepted_by.as_deref(), Some("zz-sec-editor"));
+}
+
+#[tokio::test]
+async fn sign_out_voids_older_sessions() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let id = editor(&mut conn, "leaver", Role::Editor).await;
+    let at = |secs| crate::db::Session {
+        user_id: id,
+        issued: chrono::Utc::now() + chrono::Duration::seconds(secs),
+    };
+    let old = at(-60);
+    assert!(
+        crate::db::session_user(&mut conn, &old)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    crate::db::sign_out(&mut conn, id).await.unwrap();
+    assert!(
+        crate::db::session_user(&mut conn, &old)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A sign-in after the logout works again.
+    assert!(
+        crate::db::session_user(&mut conn, &at(60))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn editorial_prs_against_postgres() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+    // Editors for open PRs: whoever merged a community PR, plus active editors and admins here.
+    use crate::schema::pr_submissions::dsl as ps;
+    diesel::insert_into(ps::pr_submissions)
+        .values((
+            ps::url_key.eq("zz-ed.example/a"),
+            ps::url.eq("https://zz-ed.example/a"),
+            ps::title.eq("A"),
+            ps::domain.eq("zz-ed.example"),
+            ps::github_login.eq("zz-contrib"),
+            ps::pr_number.eq(999_801),
+            ps::pr_state.eq(PrState::Merged),
+            ps::pr_created_at.eq(chrono::Utc::now()),
+            ps::merged_by.eq("ZZ-Merger"),
+        ))
+        .execute(conn)
+        .await
+        .unwrap();
+    editor(conn, "zz-ed-active", Role::Editor).await;
+    editor(conn, "zz-ed-reader", Role::Reader).await;
+    let logins = editor_logins(conn).await.unwrap();
+    assert!(logins.contains("zz-merger"));
+    assert!(logins.contains("zz-ed-active"));
+    assert!(!logins.contains("zz-ed-reader"));
+    assert!(!logins.contains("zz-contrib"));
+
+    // Turning out editorial drops the PR's links, votes included.
+    let ed = editor(conn, "zz-ed-voter", Role::Editor).await;
+    upsert_pr_links(conn, &[pr_link(999_802, "zz-ed.example/b", "c1", 1)])
+        .await
+        .unwrap();
+    let id: i32 = pr_links::table
+        .filter(pr_links::pr_number.eq(999_802))
+        .select(pr_links::id)
+        .first(conn)
+        .await
+        .unwrap();
+    toggle_vote(conn, VoteOn::PrLink(id), ed, Verdict::Accepted)
+        .await
+        .unwrap();
+    drop_pr_links(conn, 999_802).await.unwrap();
+    let left: i64 = pr_links::table
+        .filter(pr_links::pr_number.eq(999_802))
+        .count()
+        .get_result(conn)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn pr_link_edits_survive_the_sync() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+    let ed = editor(conn, "zz-edit-editor", Role::Editor).await;
+    let row = pr_link(999_901, "zz-edit.example/a", "c1", 1);
+    upsert_pr_links(conn, std::slice::from_ref(&row))
+        .await
+        .unwrap();
+    let id: i32 = pr_links::table
+        .filter(pr_links::pr_number.eq(999_901))
+        .select(pr_links::id)
+        .first(conn)
+        .await
+        .unwrap();
+    let mut edit = open_pr_link(conn, id).await.unwrap().unwrap();
+    edit.title = "A post, without the blog's name".into();
+    edit.category = "Rust Walkthroughs".into();
+    update_pr_link(conn, id, &edit, ed).await.unwrap();
+    // The next sync reads the PR again; the edit stays.
+    upsert_pr_links(conn, &[row]).await.unwrap();
+    let now = open_pr_link(conn, id).await.unwrap().unwrap();
+    assert_eq!(now.title, "A post, without the blog's name");
+    assert_eq!(now.category, "Rust Walkthroughs");
+}

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Submit link · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("submit", me.can_edit()) %}{% endcall %}
+<h1>Submit a link</h1>
+
+<form method="get" action="/community/submit" class="url-form">
+  <input type="url" name="url" value="{{ url }}" required autofocus
+         placeholder="Paste a link…" aria-label="Link" data-check-url>
+  <noscript><button type="submit" class="button">Check</button></noscript>
+</form>
+
+{% if let Some(err) = error %}<p class="notice error">{{ err }}</p>{% endif %}
+
+<div id="check" aria-live="polite">
+  {% if let Some(html) = check_html %}{{ html|safe }}{% endif %}
+</div>
+{% endblock %}

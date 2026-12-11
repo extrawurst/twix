@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Domains · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("archive", me.can_edit()) %}{% endcall %}
+{% call m::archive_tabs("domains") %}{% endcall %}
+{% call m::archive_stats(totals) %}{% endcall %}
+
+{% call m::search_form("/community/domains", search, "Filter domains, e.g. github.io", matching, "domains") %}{% endcall %}
+
+<div class="table-wrap">
+<table class="stats-table">
+  <thead><tr>
+    <th>Domain</th>
+    <th class="num">{% call m::sort_head(columns[0]) %}{% endcall %}</th>
+    <th class="num">{% call m::sort_head(columns[1]) %}{% endcall %}</th>
+    <th class="num" title="Share of PR-proposed links that got published">Rate</th>
+    <th class="num">In draft</th>
+    <th class="num">Authors</th>
+    <th>{% call m::sort_head(columns[2]) %}{% endcall %}</th>
+  </tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td><a href="/community/domains/{{ r.domain }}">{{ r.domain }}</a></td>
+    <td class="num">{{ r.published }}</td>
+    <td class="num">{% if r.rejected > 0 %}<span class="rejected">{{ r.rejected }}</span>{% else %}<span class="muted">0</span>{% endif %}</td>
+    <td class="num">{% if let Some(x) = r.rate %}<span class="{{ crate::view::rate_class(r.published, r.rejected) }}">{{ x }}</span>{% else %}<span class="muted">–</span>{% endif %}</td>
+    <td class="num">{% call m::num(r.in_draft) %}{% endcall %}</td>
+    <td class="num">{% if r.authors > 0 %}{{ r.authors }}{% else %}<span class="muted">–</span>{% endif %}</td>
+    <td class="muted">{% if let Some(l) = r.last %}{{ l }}{% else %}–{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% call m::pager(paging) %}{% endcall %}
+{% endblock %}

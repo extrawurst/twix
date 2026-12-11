@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("draft", me.can_edit()) %}{% endcall %}
+<div class="page-head">
+  <h1>Draft {% if let Some(issue) = issue %}{{ issue }}{% endif %} <span class="sub">Updates from Rust Community</span></h1>
+</div>
+{% if let Some(e) = editorial %}
+<p class="section-pr"><span>Community PR <a href="{{ e.url }}" target="_blank" rel="noopener noreferrer"><b>#{{ e.number }}</b></a> by @{{ e.author }}, opened on GitHub</span></p>
+{% endif %}
+{% if section_pr.is_some() || (me.can_edit() && can_open_section) %}
+<p class="section-pr" id="section-pr">
+  {% if let Some((pr, updated)) = section_pr %}<span>Section PR <a href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr.pr_number }}" target="_blank" rel="noopener noreferrer"><b>#{{ pr.pr_number }}</b></a>{% if pr.state == crate::store::PrState::Closed %} <span class="muted">closed unmerged</span>{% else if pr.state == crate::store::PrState::Merged %} <span class="muted">merged</span>{% endif %} · opened by @{{ pr.opened_by }} · updated {{ updated }} by @{{ pr.updated_by }}</span>{% endif %}
+  {% if me.can_edit() && can_open_section && section_state != Some(crate::store::PrState::Merged) %}<a class="button small" href="/community/section-pr" title="See exactly what the PR will contain before anything is written">{% if section_state == Some(crate::store::PrState::Open) %}Preview update{% else %}Preview section PR{% endif %}</a>{% endif %}
+</p>
+{% if let Some(e) = editorial %}<p class="notice">Voting is closed while community PR #{{ e.number }} is open. Closing it on GitHub without merging reopens voting.</p>
+{% else if voting_locked %}{% if let Some((pr, _)) = section_pr %}<p class="notice">Voting is closed while section PR #{{ pr.pr_number }} is {% if pr.state == crate::store::PrState::Merged %}merged{% else %}open. Closing it on GitHub without merging reopens voting{% endif %}.</p>{% endif %}{% endif %}
+{% endif %}
+
+{% if issue.is_none() %}
+<section class="card">
+  <p>No draft issue yet: it starts once TWIR adds the next file to <code>draft/</code>. {% if me.is_admin() %}You can also run the <a href="/admin#import">repo import</a>.{% endif %}</p>
+</section>
+{% endif %}
+{% call m::tabs(tabs) %}{% endcall %}
+
+{% if items.is_empty() && open_prs.is_empty() %}
+<section class="card"><p class="muted">{{ empty_text }}</p></section>
+{% endif %}
+
+{% if !open_prs.is_empty() %}
+<details class="group cards open-prs" id="open-prs" open>
+  <summary><h2 title="Open on GitHub, not in the draft until merged. Votes move onto the link once it is.">Pull requests <span class="count">{{ open_prs.len() }}</span></h2></summary>
+  {% for pr in open_prs %}
+  <div class="list">
+    <div class="card-head">
+      <a class="src" href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr.number }}" target="_blank" rel="noopener noreferrer" title="{{ pr.title }}"><b>PR #{{ pr.number }}</b></a>
+      {% call m::submitter(pr.author, pr.record) %}{% endcall %}
+      {% if let Some(i) = pr.stale_for %}<span class="pr-open-warn" title="This PR adds to an issue that's already out: close it or ask for a rebase onto the current draft.">for {{ i }}, already published</span>{% endif %}
+      <span class="when">{{ pr.opened }}</span>
+      <span class="acts">{% if me.can_edit() && can_close %}<a href="/community/prs/{{ pr.number }}/close" title="Close this PR with a standard response, after you confirm">Close…</a>{% endif %}</span>
+    </div>
+    {% for link in pr.links %}
+    <article class="entry{% if link.row.denied_by.is_some() %} excluded{% endif %}" id="pr-link-{{ link.row.id }}">
+      <div class="entry-body">
+        {% call m::entry_title(link) %}{% endcall %}
+        <div class="meta">
+          {% call m::pills(link) %}{% endcall %}
+          {% if me.can_edit() %}<a href="/community/pr-links/{{ link.row.id }}/edit" title="Fix the title, category, tags or author before it's exported">Edit</a>{% endif %}
+          {% if link.in_draft %}<span class="dup">Already in this draft</span>{% endif %}
+          {% call m::duplicates(link.earlier) %}{% endcall %}
+          {% if !link.rejected_before.is_empty() %}<span class="no">Not accepted before:
+            {% for r in link.rejected_before %}{% if !loop.first %}, {% endif %}<a href="https://github.com/{{ crate::github::repo() }}/pull/{{ r.pr_number }}" target="_blank" rel="noopener"{% if let Some(reason) = r.reason %} title="{{ reason }}"{% endif %}>#{{ r.pr_number }}</a> by @{{ r.github_login }}{% endfor %}</span>{% endif %}
+        </div>
+        {% if link.row.denied_by.is_some() || link.row.accepted_by.is_some() || link.row.edited_by.is_some() %}
+        <div class="meta who">
+          {% if link.row.denied_by.is_some() %}<span class="pr-open-warn">Denied, but the PR is still open</span>{% endif %}
+          {% if let Some(by) = link.row.edited_by %}<span>edited by @{{ by }}</span>{% endif %}
+          {% if let Some(a) = link.row.accepted_by %}<span class="yes">✓ {{ a }}</span>{% endif %}
+          {% if let Some(d) = link.row.denied_by %}<span class="no">✗ {{ d }}</span>{% endif %}
+        </div>
+        {% endif %}
+      </div>
+      {% if me.can_edit() %}{% call m::vote("pr-links", link.row.id, link.row.mine, back, voting_locked) %}{% endcall %}{% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  {% endfor %}
+</details>
+{% endif %}
+
+{% if !items.is_empty() %}
+<details class="group cards" id="editorial" open>
+  <summary><h2 title="In the draft: added in twix or merged into the repo's draft.">Editorial <span class="count">{{ items.len() }}</span></h2></summary>
+  {% for item in items %}
+  <div class="list">
+    <div class="card-head">
+      {% if let Some(by) = item.row.submitted_by %}<b class="src">By</b><span class="pill"><b><a href="/community/contributors/{{ by }}">@{{ by }}</a></b></span>
+      {% else if let Some(v) = item.via %}{% if let Some(pr) = v.pr_number %}<a class="src" href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr }}" target="_blank" rel="noopener noreferrer"><b>PR #{{ pr }}</b></a>{% else %}<b class="src">From the repo</b>{% endif %}{% for (s, r) in item.submitters %}{% call m::submitter(s, r) %}{% endcall %}{% endfor %}
+      {% else %}<b class="src">From the repo</b>
+      {% endif %}
+      {% if let Some(w) = item.when %}<span class="when">{{ w }}</span>{% endif %}
+      <span class="acts"><a href="/community/items/{{ item.row.id }}">Details</a>{% if me.can_edit() %} · <a href="/community/items/{{ item.row.id }}/edit">Edit</a>{% endif %}</span>
+    </div>
+    <article class="entry{% if item.row.denied_by.is_some() %} excluded{% endif %}" id="item-{{ item.row.id }}">
+      <div class="entry-body">
+        {% call m::entry_title(item) %}{% endcall %}
+        <div class="meta">
+          {% call m::pills(item) %}{% endcall %}
+          {% call m::duplicates(item.earlier) %}{% endcall %}
+        </div>
+        {% if item.approver().is_some() || item.row.edited_by.is_some() || item.row.accepted_by.is_some() || item.row.denied_by.is_some() %}
+        <div class="meta who">
+          {% if let Some(v) = item.via %}{% if let Some(a) = v.approver %}<span>approved by <a href="/community/contributors/{{ a }}">@{{ a }}</a>{% if let Some(m) = v.merged_elsewhere() %} in <a href="https://github.com/{{ crate::github::repo() }}/pull/{{ m }}" target="_blank" rel="noopener">#{{ m }}</a>{% endif %}</span>{% endif %}{% endif %}
+          {% if let Some(by) = item.row.edited_by %}<span>edited by @{{ by }}</span>{% endif %}
+          {% if let Some(a) = item.row.accepted_by %}<span class="yes">✓ {{ a }}</span>{% endif %}
+          {% if let Some(d) = item.row.denied_by %}<span class="no">✗ {{ d }}</span>{% endif %}
+        </div>
+        {% endif %}
+      </div>
+      {% if me.can_edit() %}{% call m::vote("items", item.row.id, item.row.mine, back, voting_locked) %}{% endcall %}{% endif %}
+    </article>
+  </div>
+  {% endfor %}
+</details>
+{% endif %}
+
+{% if !closed.is_empty() %}
+<p class="muted small" id="closed-prs">Closed here in the last 7 days:
+  {% for c in closed %}{% if !loop.first %} · {% endif %}<a href="{{ c.comment_url }}" target="_blank" rel="noopener noreferrer">#{{ c.pr_number }}</a> closed by @{{ c.closed_by }} ({{ c.response.label() }}){% endfor %}</p>
+{% endif %}
+
+<p class="sync-note muted">{% if let Some((ago, at)) = synced %}PRs last synced <time title="{{ at }}">{{ ago }}</time>{% else %}PRs not synced yet{% endif %}</p>
+
+{% endblock %}

@@ -1,0 +1,143 @@
+{% macro record(r) -%}
+{%- if r.published > 0 -%}
+{{ r.published }} published
+{%- if let Some(l) = r.last %}, last <a href="{{ l.url }}" target="_blank" rel="noopener">{{ l.label }}</a>{% endif -%}
+{%- if !r.others.is_empty() %} · {% endif -%}
+{%- endif -%}
+{%- if !r.others.is_empty() -%}{{ r.others }}{%- else if r.published == 0 && r.rejected == 0 -%}new{%- endif -%}
+{%- if r.rejected > 0 -%}{% if r.published > 0 || !r.others.is_empty() %} · {% endif %}<span class="rejected">{{ r.rejected }} rejected PR{% if r.rejected != 1 %}s{% endif %}</span>{%- endif -%}
+{%- endmacro %}
+
+{# Pill form of a record: just the accepted count, green from a 99% rate, orange below; details on hover/tap. #}
+{% macro record_short(r) -%}
+{%- if r.published == 0 && r.rejected == 0 -%}<span class="tip" tabindex="0" data-tip="{% if r.others.is_empty() %}Never published{% else %}{{ r.others }}{% endif %}">new</span>
+{%- else -%}<span class="tip {{ crate::view::rate_class(r.published, r.rejected) }}" tabindex="0" data-tip="{{ r.published }} published
+{%- if r.rejected > 0 %} · {{ r.rejected }} rejected PR{% if r.rejected != 1 %}s{% endif %}{% endif %}
+{%- if let Some(l) = r.last %} · last {{ l.label }}{% endif %}
+{%- if !r.others.is_empty() %} · {{ r.others }}{% endif %}">{{ r.published }} accepted</span>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro community_nav(active, can_edit) %}
+<nav class="module-nav" aria-label="Community updates">
+  <a href="/community" {% if active == "draft" %}class="active" aria-current="page"{% endif %}>Draft</a>
+  {% if can_edit %}<a href="/community/submit" {% if active == "submit" %}class="active" aria-current="page"{% endif %}>Submit link</a>{% endif %}
+  <a href="/community/export" {% if active == "export" %}class="active" aria-current="page"{% endif %}>Export</a>
+  <a href="/community/issues" {% if active == "archive" %}class="active" aria-current="page"{% endif %}>Archive</a>
+  <a href="/community/guide" {% if active == "guide" %}class="active" aria-current="page"{% endif %}>How it works</a>
+</nav>
+{% endmacro %}
+
+{% macro archive_tabs(active) %}
+<nav class="tabs archive-tabs" aria-label="Archive">
+  <a href="/community/issues" {% if active == "issues" %}class="active" aria-current="page"{% endif %}>Issues by year</a>
+  <a href="/community/domains" {% if active == "domains" %}class="active" aria-current="page"{% endif %}>Domains</a>
+  <a href="/community/contributors" {% if active == "contributors" %}class="active" aria-current="page"{% endif %}>Contributors</a>
+  <a href="/community/editors" {% if active == "editors" %}class="active" aria-current="page"{% endif %}>Editors</a>
+</nav>
+{% endmacro %}
+
+{% macro archive_stats(t) %}
+<dl class="stat-row">
+  <div><dt>{{ t.issues }}</dt><dd>issues</dd></div>
+  <div><dt>{{ t.links }}</dt><dd>published links</dd></div>
+  <div><dt>{{ t.domains }}</dt><dd>domains</dd></div>
+  <div><dt>{{ t.contributors }}</dt><dd>contributors</dd></div>
+  <div><dt class="rejected">{{ t.rejected }}</dt><dd>rejected PR links</dd></div>
+</dl>
+{% endmacro %}
+
+{% macro tabs(list) %}
+<nav class="tabs">
+  {% for tab in list %}
+  <a href="{{ tab.href }}" {% if tab.active %}class="active" aria-current="page"{% endif %}>{{ tab.label }} <span class="count">{{ tab.count }}</span></a>
+  {% endfor %}
+</nav>
+{% endmacro %}
+
+{% macro search_form(base, search, placeholder, matching, noun) %}
+<form method="get" action="{{ base }}" class="list-search">
+  <input type="search" name="q" value="{{ search }}" placeholder="{{ placeholder }}" aria-label="Filter">
+  <button type="submit" class="button small">Filter</button>
+  {% if !search.is_empty() %}<a href="{{ base }}" class="small">Clear</a>{% endif %}
+  <span class="muted small">{{ matching }} {{ noun }}</span>
+</form>
+{% endmacro %}
+
+{# A table count, muted when zero. #}
+{% macro num(n) %}{% if n > 0 %}{{ n }}{% else %}<span class="muted">0</span>{% endif %}{% endmacro %}
+
+{% macro sort_head(c) %}<a href="{{ c.href }}" {% if c.active %}class="active" aria-sort="descending"{% endif %}>{{ c.label }}{% if c.active %} ↓{% endif %}</a>{% endmacro %}
+
+{% macro pager(p) %}
+{% if p.pages > 1 %}
+<nav class="pager">
+  {% if let Some(h) = p.prev %}<a href="{{ h }}">← Previous</a>{% else %}<span></span>{% endif %}
+  <span class="muted small">Page {{ p.page }} of {{ p.pages }}</span>
+  {% if let Some(h) = p.next %}<a href="{{ h }}">Next →</a>{% else %}<span></span>{% endif %}
+</nav>
+{% endif %}
+{% endmacro %}
+
+{# A contributor's PR history as a pill, e.g. "@miruji 3 accepted · 1 rejected". #}
+{% macro submitter(login, r) -%}
+<span class="pill"><b><a href="/community/contributors/{{ login }}">@{{ login }}</a></b>
+{%- if r.accepted == 0 && r.rejected == 0 %} first contribution
+{%- else %} <span class="tip {{ crate::view::rate_class(r.accepted, r.rejected) }}" tabindex="0" data-tip="{{ r.accepted }} accepted · {{ r.rejected }} rejected PR{% if r.rejected != 1 %}s{% endif %}">{{ r.accepted }} accepted</span>{% endif %}</span>
+{%- endmacro %}
+
+{# Shared by draft items and PR links on the draft page; `v` is the row's view. #}
+{% macro entry_title(v) -%}
+<a class="entry-title" href="{{ v.row.url }}" target="_blank" rel="noopener noreferrer">{% if !v.row.tags.is_empty() %}<span class="tags">{{ v.row.tags }}</span> {% endif %}{{ v.row.title }}</a>
+{%- endmacro %}
+
+{% macro pills(v) %}
+<span class="cat">{{ v.row.category }}</span>
+<span class="pill"><b><a href="/community/domains/{{ v.row.domain }}">{{ v.row.domain }}</a></b> {% call record_short(v.domain_record) %}{% endcall %}</span>
+{% if let Some(author) = v.row.author_github %}<span class="pill"><b><a href="/community/contributors/{{ author }}">@{{ author }}</a></b> {% call record_short(v.author_record) %}{% endcall %}</span>{% endif %}
+{% endmacro %}
+
+{% macro duplicates(earlier) %}
+{% if !earlier.is_empty() %}<span class="dup">Duplicate of
+  {% for e in earlier.iter() %}{% if !loop.first %}, {% endif %}<a href="{{ e.url }}">{{ e.label }}</a>{% endfor %}</span>{% endif %}
+{% endmacro %}
+
+{# `kind` is the route: "items" or "pr-links". #}
+{% macro vote(kind, id, mine, back, locked) %}
+{% let yes = mine.as_ref() == Some(&crate::store::Verdict::Accepted) %}
+{% let no = mine.as_ref() == Some(&crate::store::Verdict::Denied) %}
+<form method="post" action="/community/{{ kind }}/{{ id }}/rate" class="rate">
+  <input type="hidden" name="back" value="{{ back }}">
+  <button name="verdict" value="accepted" class="vote yes{% if yes %} on{% endif %}" title="Accept" aria-label="Accept" aria-pressed="{{ yes }}"{% if locked %} disabled{% endif %}>✓</button>
+  <button name="verdict" value="denied" class="vote no{% if no %} on{% endif %}" title="Deny" aria-label="Deny" aria-pressed="{{ no }}"{% if locked %} disabled{% endif %}>✗</button>
+</form>
+{% endmacro %}
+
+{# Category radios plus author and tags, shared by the submit check and the edit page. #}
+{% macro link_fields(form, suggestion) %}
+  <fieldset class="choices">
+    <legend>Category{% if !suggestion.is_empty() %} <span class="muted small">suggested: {{ suggestion }}</span>{% endif %}</legend>
+    {% for c in crate::twir::CATEGORIES %}
+    <label class="choice">
+      <input type="radio" name="category" value="{{ c }}" required {% if form.category == **c %}checked{% endif %}>
+      <span>{{ c }}</span>
+    </label>
+    {% endfor %}
+    {# Imported items may carry a legacy category. #}
+    {% if !crate::twir::CATEGORIES.contains(&form.category.as_str()) %}
+    <label class="choice">
+      <input type="radio" name="category" value="{{ form.category }}" checked>
+      <span>{{ form.category }}</span>
+    </label>
+    {% endif %}
+  </fieldset>
+
+  <div class="row">
+    <label>Author's GitHub handle
+      <input type="text" name="author" value="{{ form.author }}" placeholder="optional">
+    </label>
+    <label>Tags
+      <input type="text" name="tags" value="{{ form.tags }}" placeholder="[video], [audio]…">
+    </label>
+  </div>
+{% endmacro %}

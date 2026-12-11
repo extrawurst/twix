@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Contributors · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("archive", me.can_edit()) %}{% endcall %}
+{% call m::archive_tabs("contributors") %}{% endcall %}
+{% call m::archive_stats(totals) %}{% endcall %}
+
+{% call m::search_form("/community/contributors", search, "Filter by GitHub handle", matching, "people") %}{% endcall %}
+
+<p class="muted small">Accepted: published links they proposed in a PR. Rejected: their closed PRs whose link never got published. Authored: published links they wrote. Approved: published links they approved as an editor.</p>
+<div class="table-wrap">
+<table class="stats-table">
+  <thead><tr>
+    <th>Contributor</th>
+    <th class="num">{% call m::sort_head(columns[0]) %}{% endcall %}</th>
+    <th class="num">{% call m::sort_head(columns[1]) %}{% endcall %}</th>
+    <th class="num" title="Accepted share of their decided PR proposals">Rate</th>
+    <th class="num">{% call m::sort_head(columns[2]) %}{% endcall %}</th>
+    <th class="num">{% call m::sort_head(columns[3]) %}{% endcall %}</th>
+  </tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td><a href="/community/contributors/{{ r.login }}">@{{ r.login }}</a></td>
+    <td class="num">{% call m::num(r.accepted) %}{% endcall %}</td>
+    <td class="num">{% if r.rejected > 0 %}<span class="rejected">{{ r.rejected }}</span>{% else %}<span class="muted">0</span>{% endif %}</td>
+    <td class="num">{% if let Some(x) = r.rate %}<span class="{{ crate::view::rate_class(r.accepted, r.rejected) }}">{{ x }}</span>{% else %}<span class="muted">–</span>{% endif %}</td>
+    <td class="num">{% call m::num(r.authored) %}{% endcall %}</td>
+    <td class="num">{% call m::num(r.approved) %}{% endcall %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% call m::pager(paging) %}{% endcall %}
+{% endblock %}

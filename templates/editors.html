@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Editors · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("archive", me.can_edit()) %}{% endcall %}
+{% call m::archive_tabs("editors") %}{% endcall %}
+{% call m::archive_stats(totals) %}{% endcall %}
+
+<p class="muted small">Everyone the history counts as an editor: they merged a community PR or made a commit adding more than 5 links. Approved: published links credited to them as approver. Batch PRs: PRs they opened with such a commit. Merged: community PRs they merged.</p>
+<div class="table-wrap">
+<table class="stats-table">
+  <thead><tr>
+    <th>Editor</th>
+    <th>Here</th>
+    <th class="num">{% call m::sort_head(columns[0]) %}{% endcall %}</th>
+    <th class="num">{% call m::sort_head(columns[1]) %}{% endcall %}</th>
+    <th class="num">{% call m::sort_head(columns[2]) %}{% endcall %}</th>
+  </tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td><a href="/community/editors/{{ r.login }}">@{{ r.login }}</a></td>
+    <td class="muted">{% if let Some(role) = r.role %}{{ role }}{% else %}–{% endif %}</td>
+    <td class="num">{% call m::num(r.approved) %}{% endcall %}</td>
+    <td class="num">{% call m::num(r.batch_prs) %}{% endcall %}</td>
+    <td class="num">{% call m::num(r.merged) %}{% endcall %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

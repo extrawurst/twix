@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Section PR · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("draft", me.can_edit()) %}{% endcall %}
+<div class="page-head">
+  <h1>Section PR {% if let Some(n) = number %}for issue {{ n }}{% endif %} <span class="sub">Updates from Rust Community, as the export</span></h1>
+</div>
+
+{% if let Some(r) = recorded %}
+<p class="notice ok">Section PR <a href="https://github.com/{{ crate::github::repo() }}/pull/{{ r.pr_number }}" target="_blank" rel="noopener noreferrer">#{{ r.pr_number }}</a> opened by @{{ r.opened_by }} on {{ r.opened_at.format("%Y-%m-%d") }}, last updated by @{{ r.updated_by }} on {{ r.updated_at.format("%Y-%m-%d %H:%M") }} UTC.</p>
+{% endif %}
+{% if let Some(msg) = blocked %}<p class="notice warn">{{ msg }}</p>{% endif %}
+
+{% if let Some(p) = preview %}
+<details class="card fold">
+  <summary><h2>What changes in <code>draft/</code> <span class="count">+{{ p.lines('+') }} −{{ p.lines('-') }}</span></h2></summary>
+  <p class="muted small">The community section of the draft file on <code>{{ p.default_branch }}</code>, and what the PR turns it into.</p>
+  <pre class="diff">{% for l in p.diff %}<span class="{% if l.sign == '+' %}add{% else if l.sign == '-' %}del{% else if l.sign == '…' %}gap{% endif %}">{{ l.sign }} {{ l.text }}</span>{% endfor %}</pre>
+</details>
+
+<details class="card fold">
+  <summary><h2>Commits <span class="count">{{ p.commits.len() }}</span></h2></summary>
+  <p class="muted small">Branch <code>{{ p.branch }}</code>, rebuilt from <code>{{ p.default_branch }}</code>{% if p.branch_exists %} and force-updated{% endif %}.
+    Links from contributors' PRs keep their original commit; the last commit is yours.</p>
+  <ol class="commits">
+    {% for c in p.commits %}
+    <li>
+      <b>{% if let Some(a) = c.author %}{{ a }}{% else %}you, @{{ me.github_login }}{% endif %}</b>{% if !c.date.is_empty() %} <span class="muted small">{{ c.date }}</span>{% endif %}
+      {% if let Some(t) = c.adds %}<span class="muted small">adds “{{ t }}”</span>{% endif %}
+      <pre class="message">{{ c.message }}</pre>
+    </li>
+    {% endfor %}
+  </ol>
+</details>
+
+{% if !p.approve.is_empty() %}
+<details class="card fold">
+  <summary><h2>You'll approve {{ p.approve.len() }} link{% if p.approve.len() != 1 %}s{% endif %} nobody voted on</h2></summary>
+  <p class="muted small">They get your ✓ once GitHub accepted the PR. Links that already have a ✓ keep theirs.</p>
+  <ul>{% for l in p.approve %}<li><a href="{{ l.url }}" target="_blank" rel="noopener noreferrer">{{ l.title }}</a> <span class="muted small">{{ l.category }}</span></li>{% endfor %}</ul>
+</details>
+{% endif %}
+
+<form method="post" action="/community/section-pr" class="card stack">
+  <input type="hidden" name="fingerprint" value="{{ p.fingerprint }}">
+  <p><b>This writes the commits above as @{{ me.github_login }}, points <code>{{ p.branch }}</code> at them and
+  {% if let Some(pr) = p.open_pr %}updates PR #{{ pr.number }}{% else %}opens a PR into <code>{{ p.default_branch }}</code>{% endif %}.</b>
+  GitHub asks you to sign in again first; that sign-in is used for this one run only. If anything above
+  changed in the meantime, nothing is written.</p>
+  <div class="actions">
+    <button type="submit" class="button">{% if p.open_pr.is_some() %}Update the section PR{% else %}Open the section PR{% endif %}</button>
+    <a href="/community">Cancel</a>
+  </div>
+</form>
+{% else %}
+<p><a href="/community">Back to the draft</a></p>
+{% endif %}
+{% endblock %}

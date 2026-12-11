@@ -1,0 +1,4 @@
+# Latest stable everywhere; run `rustup update` locally when CI's clippy finds more than yours.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

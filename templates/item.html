@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}{{ item.title }} · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% if item.published %}{% call m::community_nav("archive", me.can_edit()) %}{% endcall %}{% else %}{% call m::community_nav("draft", me.can_edit()) %}{% endcall %}{% endif %}
+<p class="back"><a href="{{ issue_href }}">← {{ issue_label }}</a></p>
+
+<div class="page-head">
+  <h1>{% if !item.tags.is_empty() %}<span class="tags">{{ item.tags }}</span> {% endif %}{{ item.title }}
+    <span class="sub break">{{ item.url }}</span></h1>
+  <a class="button small" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">Open post ↗</a>
+</div>
+
+<dl class="card detail">
+  <div><dt>Issue</dt><dd><a href="{{ issue_href }}">{{ issue_label }}</a>{% if !item.published %} · current draft{% endif %}</dd></div>
+  <div><dt>Category</dt><dd>{{ item.category }}</dd></div>
+  <div><dt>Domain</dt><dd><a href="/community/domains/{{ item.domain }}">{{ item.domain }}</a> <span class="muted">{% call m::record(domain_record) %}{% endcall %}</span></dd></div>
+  <div><dt>Author</dt><dd>{% if let Some(a) = item.author_github %}<a href="/community/contributors/{{ a }}">@{{ a }}</a>{% if let Some(r) = author_record %} <span class="muted">{% call m::record(r) %}{% endcall %}</span>{% endif %}{% else %}<span class="muted">unknown</span>{% endif %}</dd></div>
+  <div><dt>Submitted by</dt><dd>
+    {% if let Some(by) = item.submitted_by %}<a href="/community/contributors/{{ by }}">@{{ by }}</a> <span class="muted">in twix</span>
+    {% else if let Some(o) = origin %}{% if !o.submitters.is_empty() %}{% for s in o.submitters %}{% if !loop.first %}, {% endif %}<a href="/community/contributors/{{ s }}">@{{ s }}</a>{% endfor %}{% if let Some(pr) = o.pr_number %} <span class="muted">first in</span> <a href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr }}" target="_blank" rel="noopener">#{{ pr }}</a>{% endif %}{% else %}<span class="muted">an editor (no contributor PR)</span>{% endif %}
+    {% else %}<span class="muted">unknown</span>{% endif %}
+  </dd></div>
+  <div><dt>Approved by</dt><dd>
+    {% if let Some(a) = item.accepted_by %}<span class="yes">✓ {{ a }}</span> <span class="muted">in twix</span>
+    {% else if let Some(o) = origin %}{% if let Some(a) = o.approver %}<a href="/community/contributors/{{ a }}">@{{ a }}</a>{% if let Some(pr) = o.merged_pr %} in <a href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr }}" target="_blank" rel="noopener">#{{ pr }}</a>{% endif %}{% else %}<span class="muted">unknown</span>{% endif %}
+    {% else %}<span class="muted">{% if item.published %}unknown{% else %}not yet{% endif %}</span>{% endif %}
+  </dd></div>
+  {% if let Some(d) = item.denied_by %}<div><dt>Denied by</dt><dd class="no">✗ {{ d }}</dd></div>{% endif %}
+  {% if let Some(e) = item.edited_by %}<div><dt>Edited by</dt><dd><a href="/community/contributors/{{ e }}">@{{ e }}</a>{% if let Some(at) = item.edited_at %} <span class="muted">{{ at.format("%Y-%m-%d") }}</span>{% endif %}</dd></div>{% endif %}
+</dl>
+
+{% if !others.is_empty() %}
+<h2 class="section">Also in</h2>
+<div class="list">
+  {% for o in others %}
+  <div class="entry"><div class="entry-body">
+    <a class="entry-title" href="{{ o.href }}">{{ o.label }}</a>
+    <div class="meta"><span>{{ o.title }}</span>{% if !o.published %}<span>current draft</span>{% endif %}</div>
+  </div></div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if !prs.is_empty() %}
+<h2 class="section">{% if prs.len() == 1 %}Pull request{% else %}Pull requests <span class="muted">{{ prs.len() }}</span>{% endif %}</h2>
+<div class="list">
+  {% for p in prs %}
+  <div class="entry"><div class="entry-body">
+    <div class="meta">
+      <span><a href="https://github.com/{{ crate::github::repo() }}/pull/{{ p.number }}" target="_blank" rel="noopener"><b>#{{ p.number }}</b></a></span>
+      <span class="{% if p.state == "merged" %}yes{% else if p.state == "closed" %}rejected{% endif %}">{{ p.state }}</span>
+      <span>{{ p.date }}</span>
+      <span>{% if p.bulk %}added by editor{% else %}proposed by{% endif %} <a href="/community/contributors/{{ p.login }}">@{{ p.login }}</a>{% if let Some(a) = p.in_pr_of %} in a PR by <a href="/community/contributors/{{ a }}">@{{ a }}</a>{% endif %}</span>
+      {% if let Some(mb) = p.merged_by %}<span>merged by <a href="/community/contributors/{{ mb }}">@{{ mb }}</a></span>{% endif %}
+    </div>
+    {% if let Some(r) = p.reason %}<p class="reason">“{{ r }}”</p>{% endif %}
+  </div></div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

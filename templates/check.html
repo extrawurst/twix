@@ -1,0 +1,69 @@
+{% import "macros.html" as m %}
+{% if let Some(err) = error %}<p class="notice error">{{ err }}</p>{% endif %}
+
+{% if let Some(d) = in_draft %}
+<p class="notice error"><strong>Already in this draft</strong> under {{ d.category }}: “{{ d.title }}”</p>
+{% else if !earlier.is_empty() %}
+<div class="notice warn">
+  <strong>Seen before</strong>
+  <ul>
+    {% for e in earlier %}
+    <li><a href="{{ e.url }}" target="_blank" rel="noopener">{{ e.issue }}</a> · {{ e.category }} · “{{ e.title }}”{% if e.denied %} · <strong>denied</strong>{% endif %}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% else %}
+<p class="notice ok"><strong>New link</strong>, not in this or any earlier issue.</p>
+{% endif %}
+
+{% if !open_prs.is_empty() %}
+<div class="notice warn">
+  <strong>Already proposed in an open PR</strong>
+  <ul>
+    {% for p in open_prs %}
+    <li><a href="/community#open-prs" target="_blank">PR #{{ p.pr_number }}</a> by @{{ p.pr_author }}, waiting for a vote on the draft page</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+{% if !rejections.is_empty() %}
+<div class="notice warn">
+  <strong>Proposed before, not accepted</strong>
+  <ul>
+    {% for r in rejections %}
+    <li><a href="https://github.com/{{ crate::github::repo() }}/pull/{{ r.pr_number }}" target="_blank" rel="noopener">PR #{{ r.pr_number }}</a> by @{{ r.github_login }}{% if let Some(reason) = r.reason %}: “{{ reason }}”{% endif %}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<dl class="facts">
+  <div><dt><a href="/community/domains/{{ domain }}" target="_blank" title="History of {{ domain }}">{{ domain }}</a></dt><dd>{% call m::record(domain_record) %}{% endcall %}</dd></div>
+  {% if let Some(r) = author_record %}<div><dt><a href="/community/contributors/{{ form.author }}" target="_blank" title="History of @{{ form.author }}">@{{ form.author }}</a></dt><dd>{% call m::record(r) %}{% endcall %}</dd></div>{% endif %}
+  {% if redirected %}<div><dt>Resolved from</dt><dd class="break">{{ original }}</dd></div>{% endif %}
+  {% if let Some(e) = fetch_error %}<div class="warn"><dt>Fetch</dt><dd>{{ e }}</dd></div>{% endif %}
+</dl>
+
+{% if no_draft %}
+<p class="notice error">There is no draft issue yet. Run the import first.</p>
+{% else if in_draft.is_none() %}
+<form method="post" action="/community/submit" class="card stack">
+  <input type="hidden" name="url" value="{{ form.url }}">
+  <p class="final-url break muted small">{{ form.url }}</p>
+
+  <label>Title
+    <input type="text" name="title" value="{{ form.title }}" required>
+  </label>
+
+  {% call m::link_fields(form, suggestion) %}{% endcall %}
+
+  {% if !earlier.is_empty() %}
+  <label class="inline"><input type="checkbox" name="force" value="1"> Add anyway, despite the earlier occurrence</label>
+  {% endif %}
+
+  <div class="actions">
+    <button type="submit" class="button">Add to draft</button>
+  </div>
+</form>
+{% endif %}

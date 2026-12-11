@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Export · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("export", me.can_edit()) %}{% endcall %}
+<div class="page-head">
+  <h1>Export {% if let Some(issue) = issue %}{{ issue }}{% endif %} <span class="sub">Updates from Rust Community, ready to paste into the draft</span></h1>
+  {% if !markdown.is_empty() %}<button type="button" class="button small" data-copy="#markdown">Copy</button>{% endif %}
+</div>
+
+<p class="muted small">
+  {{ included }} link{% if included != 1 %}s{% endif %} included{% if from_prs > 0 %} ({{ from_prs }} from open contributor PRs){% endif %}{% if unvoted > 0 %}, <a href="/community">{{ unvoted }} without a ✓ yet</a>{% endif %}.
+  {{ denied }} denied left out.
+  <a href="/community/export.md">Raw markdown</a>
+</p>
+
+{% if markdown.is_empty() %}
+<section class="card"><p class="muted">Nothing to export: neither the <a href="/community">draft</a> nor open contributor PRs have links nobody denied.</p></section>
+{% else %}
+<pre id="markdown" class="export">{% for line in crate::export::highlight(markdown) %}{% for s in line %}{% if s.class.is_empty() %}{{ s.text }}{% else %}<span class="{{ s.class }}">{{ s.text }}</span>{% endif %}{% endfor %}
+{% endfor %}</pre>
+{% endif %}
+{% endblock %}

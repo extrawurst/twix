@@ -1,0 +1,446 @@
+//! Links proposed by open this-week-in-rust PRs, synced into `pr_links` so editors can vote on
+//! them before the PR is merged or closed. No token needed: one REST call lists the open PRs and
+//! git supplies their diffs. We only touch the DB when something changed, so Neon can scale to zero.
+
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+
+use crate::{
+    AppState, git, github, history, import, links,
+    store::{self, PrState},
+    twir,
+};
+
+pub const INTERVAL: Duration = Duration::from_mins(10);
+const MAX_LINKS_PER_PR: usize = 50;
+const MAX_STATE_CHECKS: usize = 20;
+const OPEN_PR_PAGE: usize = 100;
+
+/// Draft page visits refresh data older than this. Without a token even unchanged (304) answers
+/// count against GitHub's 60 requests/hour, so visits then refresh no more often than the loop.
+fn stale_after() -> Duration {
+    if github::token().is_some() {
+        Duration::from_mins(1)
+    } else {
+        INTERVAL
+    }
+}
+
+/// In memory only: a restart starts cold and does one full sync.
+#[derive(Default)]
+pub struct OpenPrs {
+    /// Held while a sync runs, so the timer and page visits never overlap.
+    cache: tokio::sync::Mutex<Cache>,
+    /// Last time GitHub was asked, changed or not.
+    checked: Mutex<Option<DateTime<Utc>>>,
+    /// Open editorial PRs from the last full sync.
+    editorial: Mutex<Vec<EditorialPr>>,
+}
+
+impl OpenPrs {
+    pub fn checked(&self) -> Option<DateTime<Utc>> {
+        *self.checked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An open editorial PR adding links to the draft `file`, if any.
+    pub fn editorial_for(&self, file: &str) -> Option<EditorialPr> {
+        self.editorial
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|e| e.files.iter().any(|f| f == file))
+            .cloned()
+    }
+}
+
+/// An editor's own community PR made on GitHub, not here: by someone who merged a community PR
+/// before or is an active editor here, adding more than one link. It locks voting like a section
+/// PR, and its links aren't contributor proposals.
+#[derive(Clone, Debug)]
+pub struct EditorialPr {
+    pub number: i32,
+    pub author: String,
+    pub url: String,
+    /// Draft files it adds links to.
+    pub files: Vec<String>,
+}
+
+/// More links than this from an editor make their PR an editorial one.
+const EDITORIAL_MIN_LINKS: usize = 2;
+
+#[derive(Default)]
+struct Cache {
+    etag: Option<String>,
+    /// (number, head commit, title) of every open PR at the last database sync.
+    seen: Option<Vec<(i32, String, String)>>,
+}
+
+/// A section PR branch in the repo itself, e.g. one whose recording here failed. Only people
+/// with push access can make those, so contributors can't hide a PR this way.
+fn is_section_branch(head: &github::Head) -> bool {
+    head.branch.starts_with("community-updates-")
+        && head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name == github::repo())
+}
+
+/// Syncs every `INTERVAL` for as long as the server runs.
+pub fn spawn_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(INTERVAL);
+        loop {
+            tick.tick().await;
+            github::check_token(&state.http, github::API).await;
+            // A panic in one sync must not end the loop.
+            let state = state.clone();
+            if let Err(e) = tokio::spawn(async move { sync_logged(&state, "timer").await }).await {
+                tracing::error!(error = %e, "open PR sync crashed");
+            }
+        }
+    });
+}
+
+/// Starts a sync in the background when the last one is older than `stale_after()`; the page
+/// that triggered it renders right away with what's stored.
+pub fn refresh_if_stale(state: &AppState) {
+    let stale = state
+        .open_prs
+        .checked()
+        .is_none_or(|t| (Utc::now() - t).to_std().unwrap_or_default() > stale_after());
+    if !stale || state.open_prs.cache.try_lock().is_err() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move { sync_logged(&state, "page visit").await });
+}
+
+async fn sync_logged(state: &AppState, trigger: &str) {
+    match sync(state).await {
+        Ok(summary) => tracing::info!(%summary, trigger, "open PR sync"),
+        Err(e) => {
+            tracing::warn!(error = ?e, trigger, "open PR sync failed");
+            // An expired token fails every sync; find out now, not at the next tick.
+            github::check_token(&state.http, github::API).await;
+        }
+    }
+}
+
+pub async fn sync(state: &AppState) -> Result<String> {
+    let Ok(mut cache) = state.open_prs.cache.try_lock() else {
+        return Ok("A sync is already running.".into());
+    };
+    // A published issue or a new draft switches the draft page; failures mustn't block the PRs.
+    let imported = match import::import_if_draft_changed(state).await {
+        Ok(Some(summary)) => {
+            tracing::info!(%summary, "draft/ changed, imported");
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(error = ?e, "draft/ check failed");
+            false
+        }
+    };
+    // A 304 for an unchanged list doesn't count against GitHub's rate limit.
+    let url = format!(
+        "{}/pulls?state=open&per_page={OPEN_PR_PAGE}",
+        github::repo_api()
+    );
+    let list = github::get_if_changed(state, &url, cache.etag.as_deref()).await?;
+    *state
+        .open_prs
+        .checked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Utc::now());
+    let Some((res, etag)) = list else {
+        return Ok("Open PRs unchanged.".into());
+    };
+    let prs: Vec<github::Pr> = res.json().await?;
+    // We read one page only; historically the repo has far fewer open PRs.
+    if prs.len() >= OPEN_PR_PAGE {
+        tracing::error!(
+            count = prs.len(),
+            "a full page of open PRs: older ones beyond it are not synced"
+        );
+    }
+    let mut seen: Vec<_> = prs
+        .iter()
+        .map(|p| (p.number, p.head.sha.clone(), p.title.clone()))
+        .collect();
+    seen.sort();
+    if cache.seen.as_ref() == Some(&seen) {
+        cache.etag = etag;
+        return Ok("Open PRs unchanged.".into());
+    }
+
+    // Kept between runs, so later fetches only transfer what changed.
+    let dir = std::env::temp_dir().join("twix-open-prs");
+    if let Err(e) = fetch(&dir, &prs).await {
+        // A killed fetch can leave lock files behind; start fresh next time.
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return Err(e);
+    }
+    let sections = history::community_sections(state).await?;
+
+    let mut conn = state.pool.get().await?;
+    let section = store::section_pr_numbers(&mut conn).await?;
+    let editors = store::editor_logins(&mut conn).await?;
+    let (mut proposed, mut failed) = (0, 0);
+    let mut editorial = Vec::new();
+    // One bad PR mustn't block the others; any failure leaves the cache cold, so it's retried.
+    // Section PRs aren't contributors' PRs: the draft page shows them on their own.
+    for pr in prs
+        .iter()
+        .filter(|p| !section.contains(&p.number) && !is_section_branch(&p.head))
+    {
+        match sync_pr(&mut conn, &dir, &sections, &editors, pr).await {
+            Ok(Synced::Links(n)) => proposed += n,
+            Ok(Synced::Editorial(e)) => editorial.push(e),
+            Err(e) => {
+                tracing::warn!(error = ?e, pr = pr.number, "open PR sync failed for one PR");
+                failed += 1;
+            }
+        }
+    }
+
+    let editorial_count = editorial.len();
+    *state
+        .open_prs
+        .editorial
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = editorial;
+    let open: HashSet<i32> = prs.iter().map(|p| p.number).collect();
+    let left = record_left(state, &mut conn, &open).await?;
+    failed += left.failed;
+    failed += sync_section_states(state, &mut conn, &open).await?;
+    drop(conn);
+
+    // A merge put the links in the repo's draft: import them so their votes can move over.
+    if left.merged > 0 && !imported {
+        import::run(state, false).await?;
+    }
+    let mut conn = state.pool.get().await?;
+    let carried = store::carry_pr_votes(&mut conn).await?;
+    // Only now: a failed sync is retried next time instead of looking unchanged.
+    if failed == 0 {
+        *cache = Cache {
+            etag,
+            seen: Some(seen),
+        };
+    }
+
+    let mut summary = format!(
+        "{} open PRs with {proposed} community links, {editorial_count} editorial; {} merged, \
+         {} closed since the last sync; {carried} votes carried over.",
+        prs.len(),
+        left.merged,
+        left.closed
+    );
+    if failed > 0 {
+        summary.push_str(&format!(" {failed} PRs failed; see logs."));
+    }
+    Ok(summary)
+}
+
+/// Keeps `section_prs.state` in step with GitHub, so voting reopens when a section PR is
+/// closed unmerged (and locks again if it's reopened). Returns how many lookups failed.
+async fn sync_section_states(
+    state: &AppState,
+    conn: &mut store::Conn,
+    open: &HashSet<i32>,
+) -> Result<usize> {
+    let mut failed = 0;
+    for (number, stored) in store::unmerged_section_prs(conn).await? {
+        let now = if open.contains(&number) {
+            PrState::Open
+        } else if stored == PrState::Closed {
+            continue;
+        } else {
+            // Not in the open list: ask, since it may also have been opened after the list.
+            match github::json::<github::Pr>(
+                state,
+                &format!("{}/pulls/{number}", github::repo_api()),
+            )
+            .await
+            {
+                Ok(p) if p.merged_at.is_some() => PrState::Merged,
+                Ok(p) if p.state != PrState::Closed => PrState::Open,
+                Ok(_) => PrState::Closed,
+                Err(e) if is_gone(&e) => PrState::Closed,
+                Err(e) => {
+                    tracing::warn!(error = ?e, pr = number, "section PR state lookup failed");
+                    failed += 1;
+                    continue;
+                }
+            }
+        };
+        if now != stored {
+            tracing::info!(pr = number, state = %now, "section PR state changed");
+            store::set_section_pr_state(conn, number, now).await?;
+        }
+    }
+    Ok(failed)
+}
+
+/// How the PRs that left the open list ended.
+#[derive(Default)]
+struct Left {
+    merged: usize,
+    closed: usize,
+    /// Lookups or stores that failed.
+    failed: usize,
+}
+
+/// Stores whether PRs that are no longer in `open` were merged or closed.
+async fn record_left(
+    state: &AppState,
+    conn: &mut store::Conn,
+    open: &HashSet<i32>,
+) -> Result<Left> {
+    let mut left = Left::default();
+    let gone: Vec<i32> = store::open_pr_numbers(conn)
+        .await?
+        .into_iter()
+        .filter(|n| !open.contains(n))
+        .collect();
+    // One API call each; capped so a long open list can't burn the hourly rate limit.
+    for number in gone.into_iter().take(MAX_STATE_CHECKS) {
+        let pr = match github::json::<github::Pr>(
+            state,
+            &format!("{}/pulls/{number}", github::repo_api()),
+        )
+        .await
+        {
+            Ok(pr) => Some(pr),
+            // Deleted or hidden PRs answer 404/410: they can't be merged anymore.
+            Err(e) if is_gone(&e) => None,
+            Err(e) => {
+                tracing::warn!(error = ?e, pr = number, "PR state lookup failed");
+                left.failed += 1;
+                continue;
+            }
+        };
+        let state_name = match &pr {
+            Some(p) if p.merged_at.is_some() => {
+                left.merged += 1;
+                PrState::Merged
+            }
+            // Still open, just past the first page of the open list.
+            Some(p) if p.state != PrState::Closed => continue,
+            _ => {
+                left.closed += 1;
+                PrState::Closed
+            }
+        };
+        if let Err(e) = store::set_pr_state(conn, number, state_name).await {
+            tracing::warn!(error = ?e, pr = number, "storing PR state failed");
+            left.failed += 1;
+        }
+    }
+    Ok(left)
+}
+
+fn is_gone(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+        .is_some_and(|s| s == reqwest::StatusCode::NOT_FOUND || s == reqwest::StatusCode::GONE)
+}
+
+/// Stores the links one open PR adds; returns how many.
+enum Synced {
+    /// Contributor links stored for voting.
+    Links(usize),
+    Editorial(EditorialPr),
+}
+
+async fn sync_pr(
+    conn: &mut store::Conn,
+    dir: &Path,
+    sections: &HashSet<String>,
+    editors: &HashSet<String>,
+    pr: &github::Pr,
+) -> Result<Synced> {
+    let oids = git::git_output(
+        dir,
+        &["rev-list", &format!("main..refs/pull/{}", pr.number)],
+    )
+    .await?;
+    let oids: Vec<&str> = oids.lines().collect();
+    let mut added = git::added_links(dir, &oids, sections).await?;
+    let author = pr.author().to_lowercase();
+    let mut keys = HashSet::new();
+    let mut rows = Vec::new();
+    // Oldest commit first (rev-list lists newest first), so a link keeps the commit that added it.
+    let by_commit = oids
+        .iter()
+        .rev()
+        .filter_map(|oid| Some((*oid, added.remove(*oid)?.0)))
+        .flat_map(|(oid, links)| links.into_iter().map(move |l| (oid, l)));
+    // Anyone can open a PR; a huge one shouldn't flood the draft page and the database.
+    for (oid, l) in by_commit.take(MAX_LINKS_PER_PR) {
+        let Some(link) = links::parse(&l.url) else {
+            continue;
+        };
+        if !keys.insert(link.key.clone()) {
+            continue;
+        }
+        rows.push(store::NewPrLink {
+            pr_number: pr.number,
+            pr_title: pr.title.clone(),
+            pr_author: author.clone(),
+            pr_created_at: pr.created_at,
+            url: link.url,
+            url_key: link.key,
+            domain: link.domain,
+            title: l.title,
+            category: twir::category(&l.section),
+            tags: l.tags,
+            author_github: link.author_guess,
+            draft_file: Some(l.file),
+            commit_oid: Some(oid.to_string()),
+        });
+    }
+    if rows.len() >= EDITORIAL_MIN_LINKS && editors.contains(&author) {
+        store::drop_pr_links(conn, pr.number).await?;
+        let mut files: Vec<String> = rows.iter().filter_map(|r| r.draft_file.clone()).collect();
+        files.sort();
+        files.dedup();
+        return Ok(Synced::Editorial(EditorialPr {
+            number: pr.number,
+            author,
+            url: pr.html_url.clone(),
+            files,
+        }));
+    }
+    store::upsert_pr_links(conn, &rows).await?;
+    store::prune_pr_links(conn, pr.number, &keys.into_iter().collect::<Vec<_>>()).await?;
+    Ok(Synced::Links(rows.len()))
+}
+
+async fn fetch(dir: &Path, prs: &[github::Pr]) -> Result<()> {
+    if !dir.join("HEAD").exists() {
+        git::init_bare(dir).await?;
+    }
+    let refs: Vec<String> = prs
+        .iter()
+        .map(|p| format!("+refs/pull/{0}/head:refs/pull/{0}", p.number))
+        .collect();
+    let url = git::repo_url();
+    let mut args = vec![
+        "fetch",
+        "-q",
+        "--no-tags",
+        &url,
+        "+refs/heads/main:refs/heads/main",
+    ];
+    args.extend(refs.iter().map(String::as_str));
+    git::git(dir, &args).await
+}

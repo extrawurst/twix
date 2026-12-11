@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Archive {{ year }} · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("archive", me.can_edit()) %}{% endcall %}
+{% call m::archive_tabs("issues") %}{% endcall %}
+{% call m::archive_stats(totals) %}{% endcall %}
+
+<nav class="tabs years">
+  {% for y in years %}
+  <a href="/community/issues?year={{ y.year }}" {% if y.active %}class="active" aria-current="page"{% endif %}>{{ y.year }}</a>
+  {% endfor %}
+</nav>
+
+<ul class="issue-list">
+  {% for i in issues %}
+  <li>
+    <a href="{% if i.draft %}/community{% else %}/community/issues/{{ i.id }}{% endif %}">{{ i.label }}</a>
+    <span class="muted">{{ i.date }}{% if i.draft %} · draft{% endif %}</span>
+    <span class="muted small">{{ i.links }} links</span>
+  </li>
+  {% endfor %}
+</ul>
+{% endblock %}

@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}Close PR #{{ number }} · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("draft", me.can_edit()) %}{% endcall %}
+<div class="page-head">
+  <h1>Close PR #{{ number }} <span class="sub">with a standard response</span></h1>
+</div>
+
+{% if let Some(c) = last %}
+<p class="notice ok">Closed before by @{{ c.closed_by }} ({{ c.response.label() }}) on {{ c.closed_at.format("%Y-%m-%d") }}. <a href="{{ c.comment_url }}" target="_blank" rel="noopener noreferrer">Their comment</a></p>
+{% endif %}
+{% if let Some(msg) = blocked %}<p class="notice warn">{{ msg }}</p>{% endif %}
+
+<section class="card">
+  <p><a href="https://github.com/{{ crate::github::repo() }}/pull/{{ number }}" target="_blank" rel="noopener noreferrer"><b>PR #{{ number }}</b></a>{% if !author.is_empty() %} by <b>@{{ author }}</b>{% endif %}{% if !title.is_empty() %}: {{ title }}{% endif %}</p>
+  {% if !links.is_empty() %}
+  <ul>
+    {% for l in links %}
+    <li><a href="{{ l.url }}" target="_blank" rel="noopener noreferrer">{{ l.title }}</a> <span class="muted small">{{ l.domain }}</span>
+      {% if let Some(a) = l.accepted_by %}<span class="yes">✓ {{ a }}</span>{% endif %}
+      {% if let Some(d) = l.denied_by %}<span class="no">✗ {{ d }}</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
+{% if let Some(c) = confirm %}
+<form method="post" action="/community/prs/{{ number }}/close" class="card stack">
+  <input type="hidden" name="sha" value="{{ c.head_sha }}">
+  <fieldset class="stack" style="border: 0; padding: 0; margin: 0">
+    <legend><b>Response</b> <span class="muted small">posted exactly like this</span></legend>
+    {% for choice in c.choices %}
+    <label class="inline">
+      <input type="radio" name="response" value="{{ choice.kind.as_str() }}" required {% if choice.checked %}checked{% endif %}>
+      {{ choice.kind.label()|capitalize }}
+    </label>
+    <blockquote style="white-space: pre-wrap; margin: 0 0 .5rem 1.6rem; padding: .5rem .8rem; border-left: 3px solid var(--line)">{{ choice.body }}</blockquote>
+    {% endfor %}
+  </fieldset>
+  <p><b>This posts the chosen comment as @{{ me.github_login }} and closes PR #{{ number }}.</b>
+  GitHub asks you to sign in again first; that sign-in is used for this one PR only. If the PR
+  changed since you opened this page (commit {{ c.short_sha }}), nothing is posted.</p>
+  <div class="actions">
+    <button type="submit" class="button">Post and close PR #{{ number }}</button>
+    <a href="/community#open-prs">Cancel</a>
+  </div>
+</form>
+{% else %}
+<p><a href="/community#open-prs">Back to the draft</a></p>
+{% endif %}
+{% endblock %}

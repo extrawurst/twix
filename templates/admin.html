@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Admin · twix{% endblock %}
+{% block nav %}{% let area = "admin" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+<h1>Admin</h1>
+
+{% if let Some(why) = crate::github::token_rejected() %}
+<h2 class="section" id="github-token">GitHub token</h2>
+<section class="notice error">
+  <p>GitHub rejects the server's read-only <code>GITHUB_TOKEN</code>: {{ why }}</p>
+  <p>Until it's replaced, twix reads GitHub without it, so open PRs sync only every 10 minutes. Create a fine-grained token with public repositories (read-only) and an expiry of at most a year, put it in the <code>github-token</code> field of the twix 1Password item, then refresh the secret and restart twix. It's checked again every 10 minutes and on every failed sync.</p>
+</section>
+{% endif %}
+
+<h2 class="section" id="import">Repo import</h2>
+<p class="muted small">Reads all issues and drafts from the this-week-in-rust repo. Only adds what's missing; ratings, submissions and edits are kept.</p>
+<section class="card">
+  <form method="post" action="/admin/import">
+    <button type="submit" class="button small" {% if import.running %}disabled{% endif %}>
+      {% if import.running %}Importing…{% else %}Import from this-week-in-rust repo{% endif %}
+    </button>
+  </form>
+  {% if let Some(msg) = import.message %}<p class="muted small import-status">{{ msg }}{% if import.running %} Reload to see progress.{% endif %}</p>{% endif %}
+</section>
+
+<h2 class="section" id="history">Submission history from PRs</h2>
+<p class="muted small">Scans every pull request to the this-week-in-rust repo for who submitted which link, and which PRs got closed and why (the editor's last comment). Uses your GitHub sign-in, which is only kept in memory for this run. Later runs only look at PRs changed since the last one.</p>
+<section class="card">
+  <form method="post" action="/admin/pr-scan">
+    <button type="submit" class="button small" {% if scan.running %}disabled{% endif %}>
+      {% if scan.running %}Scanning…{% else %}Scan PRs{% endif %}
+    </button>
+  </form>
+  {% if let Some(msg) = scan.message %}<p class="muted small import-status">{{ msg }}{% if scan.running %} Reload to see progress.{% endif %}</p>{% endif %}
+</section>
+{% endblock %}

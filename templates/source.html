@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}{{ heading }} · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("archive", me.can_edit()) %}{% endcall %}
+{% call m::archive_tabs(tab) %}{% endcall %}
+<div class="page-head">
+  <h1>{{ heading }} <span class="sub">{{ subtitle }}</span></h1>
+  <a class="button small" href="{{ external }}" target="_blank" rel="noopener">{% if is_domain %}Open site{% else %}GitHub profile{% endif %} ↗</a>
+</div>
+
+{% call m::tabs(tabs) %}{% endcall %}
+
+{% if entries.is_empty() %}
+<section class="card"><p class="muted">Nothing here.</p></section>
+{% else %}
+<div class="list">
+  {% for e in entries %}
+  <article class="entry">
+    <div class="entry-body">
+      {% if let Some(id) = e.row.item_id %}<a class="entry-title" href="/community/items/{{ id }}">{{ e.row.title }}</a>
+      {% else %}<a class="entry-title" href="{{ e.row.url }}" target="_blank" rel="noopener noreferrer">{{ e.row.title }}</a>{% endif %}
+      <div class="meta">
+        {% match e.row.kind %}
+        {% when crate::store::HistoryKind::Published %}
+        <span class="yes">Published{% if let Some((label, href)) = e.issue %} in <a href="{{ href }}">{{ label }}</a>{% endif %}</span>
+        {% when crate::store::HistoryKind::Draft %}
+        <span>{% if e.row.denied %}<span class="no">Denied</span> in{% else %}In{% endif %} the draft{% if let Some((_, href)) = e.issue %} · <a href="{{ href }}">view</a>{% endif %}</span>
+        {% when crate::store::HistoryKind::Rejected %}
+        <span class="rejected">Rejected PR</span><span>{{ e.row.date }}</span>
+        {% endmatch %}
+        {% if let Some(c) = e.row.category %}<span>{{ c }}</span>{% endif %}
+        {% if is_domain %}{% if let Some(a) = e.row.author %}<span><a href="/community/contributors/{{ a }}">@{{ a }}</a></span>{% endif %}{% else %}<span><a href="/community/domains/{{ e.row.domain }}">{{ e.row.domain }}</a></span>{% endif %}
+        {% if !e.row.submitters.is_empty() %}<span>submitted by {% for s in e.row.submitters %}{% if !loop.first %}, {% endif %}<a href="/community/contributors/{{ s }}">@{{ s }}</a>{% endfor %}{% if let Some(pr) = e.row.pr_number %} in <a href="https://github.com/rust-lang/this-week-in-rust/pull/{{ pr }}" target="_blank" rel="noopener">#{{ pr }}</a>{% endif %}</span>{% endif %}
+        {% if let Some(a) = e.row.approver %}<span>approved by <a href="/community/contributors/{{ a }}">@{{ a }}</a></span>{% endif %}
+      </div>
+      {% if let Some(r) = e.row.reason %}<p class="reason">“{{ r }}”</p>{% endif %}
+    </div>
+    {% if e.row.item_id.is_some() %}<a class="out" href="{{ e.row.url }}" target="_blank" rel="noopener noreferrer" title="Open post" aria-label="Open post">↗</a>{% endif %}
+  </article>
+  {% endfor %}
+</div>
+{% if truncated %}<p class="muted small">Showing the newest 300.</p>{% endif %}
+{% endif %}
+{% endblock %}

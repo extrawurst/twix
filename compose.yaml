@@ -1,0 +1,18 @@
+# Local Postgres for development: `just db`. Data lives in the twix-pg volume.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: twix
+      POSTGRES_PASSWORD: twix
+      POSTGRES_DB: twix
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - twix-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "twix"]
+      interval: 2s
+      retries: 15
+volumes:
+  twix-pg:

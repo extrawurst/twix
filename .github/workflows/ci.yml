@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  pull_request:
+  # cd.yml calls this, so master is gated on the same checks before it deploys.
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # Lets the store tests run their SQL against a real Postgres (rolled back after).
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: twix
+          POSTGRES_PASSWORD: twix
+          POSTGRES_DB: twix
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U twix" --health-interval 2s --health-timeout 5s --health-retries 15
+    env:
+      TWIX_TEST_DATABASE_URL: postgres://twix:twix@localhost:5432/twix?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

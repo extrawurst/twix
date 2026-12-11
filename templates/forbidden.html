@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}No access · twix{% endblock %}
+{% block content %}
+<section class="hero">
+  <h2><strong>@{{ login }}</strong> doesn't have access to twix yet.</h2>
+  <p class="muted">Ask an admin to add you.</p>
+  <a class="button" href="/login">Back</a>
+</section>
+{% endblock %}

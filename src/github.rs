@@ -1,0 +1,462 @@
+//! The GitHub API: which repo, and the one request builder every call goes through.
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, de::DeserializeOwned};
+
+use crate::{AppState, store::PrState};
+
+/// Base URL for calls that take it as a parameter, so tests can point them at a mock.
+pub const API: &str = "https://api.github.com";
+pub const DEFAULT_REPO: &str = "rust-lang/this-week-in-rust";
+
+/// The TWIR repo as "owner/name". `TWIR_REPO` overrides it, e.g. with a fork for testing.
+#[allow(
+    clippy::panic,
+    reason = "a malformed TWIR_REPO is a deploy error, not a request error"
+)]
+pub fn repo() -> &'static str {
+    static REPO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    REPO.get_or_init(|| {
+        let valid = |s: &str| {
+            let ok = |p: &str| {
+                !p.is_empty()
+                    && p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            };
+            s.split_once('/').is_some_and(|(o, n)| ok(o) && ok(n))
+        };
+        match std::env::var("TWIR_REPO") {
+            Ok(r) if valid(r.trim()) => r.trim().to_owned(),
+            Ok(r) if !r.trim().is_empty() => panic!("TWIR_REPO must be owner/name, got {r:?}"),
+            _ => DEFAULT_REPO.to_owned(),
+        }
+    })
+}
+
+pub fn owner() -> &'static str {
+    repo().split_once('/').map_or("", |(o, _)| o)
+}
+
+pub fn name() -> &'static str {
+    repo().split_once('/').map_or("", |(_, n)| n)
+}
+
+pub fn repo_api() -> String {
+    format!("{API}/repos/{}", repo())
+}
+
+/// The configured read-only token; an empty `GITHUB_TOKEN=` line counts as unset.
+pub fn configured_token() -> Option<String> {
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// GitHub's answer when it last rejected `GITHUB_TOKEN`; reads then go out without it.
+static TOKEN_REJECTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Why GitHub rejects the configured token, if it does. Tokens expire (at most a year for
+/// rust-lang), so this is shown in the UI rather than only logged.
+pub fn token_rejected() -> Option<String> {
+    TOKEN_REJECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn set_token_rejected(why: Option<String>) {
+    *TOKEN_REJECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = why;
+}
+
+/// The read-only token for public reads, unless GitHub rejected it.
+pub fn token() -> Option<String> {
+    configured_token().filter(|_| token_rejected().is_none())
+}
+
+/// Asks GitHub whether the configured token can read the repo, and records the answer.
+pub async fn check_token(http: &reqwest::Client, api: &str) {
+    let Some(token) = configured_token() else {
+        return;
+    };
+    match token_answer(http, api, &token).await {
+        TokenAnswer::Rejected(why) => {
+            tracing::error!(%why, "GitHub rejects GITHUB_TOKEN; reading without it");
+            set_token_rejected(Some(why));
+        }
+        TokenAnswer::Accepted => {
+            if token_rejected().is_some() {
+                tracing::info!("GitHub accepts GITHUB_TOKEN again");
+            }
+            set_token_rejected(None);
+        }
+        TokenAnswer::Unknown => {}
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum TokenAnswer {
+    Accepted,
+    Rejected(String),
+    /// Network trouble, a rate limit or a server error: says nothing about the token.
+    Unknown,
+}
+
+/// 401, or a 403 that isn't a rate limit, rejects the token.
+async fn token_answer(http: &reqwest::Client, api: &str, token: &str) -> TokenAnswer {
+    let url = format!("{api}/repos/{}", repo());
+    let res = match base(http, reqwest::Method::GET, &url)
+        .bearer_auth(token)
+        .send()
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::warn!(error = %net(e), "GITHUB_TOKEN check failed");
+            return TokenAnswer::Unknown;
+        }
+    };
+    let status = res.status();
+    let rate_limited = res
+        .headers()
+        .get("x-ratelimit-remaining")
+        .is_some_and(|v| v == "0");
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        || (status == reqwest::StatusCode::FORBIDDEN && !rate_limited)
+    {
+        TokenAnswer::Rejected(describe(res).await)
+    } else if status.is_success() {
+        TokenAnswer::Accepted
+    } else {
+        TokenAnswer::Unknown
+    }
+}
+
+/// Whose credentials a GitHub API request carries. Grep `Auth::User` for every use of a
+/// signed-in user's token.
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+    /// Public data: the optional read-only server `GITHUB_TOKEN`, else unauthenticated.
+    Public,
+    /// A user's OAuth token, held in memory for one request or job and never stored.
+    User(&'a str),
+}
+
+/// Every GitHub API request goes through here (the OAuth code exchange in auth.rs aside).
+pub fn request(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    auth: Auth<'_>,
+) -> reqwest::RequestBuilder {
+    let req = base(http, method, url);
+    match auth {
+        // The server token lifts the 60 requests/hour limit for unauthenticated calls.
+        Auth::Public => match token() {
+            Some(token) => req.bearer_auth(token),
+            None => req,
+        },
+        Auth::User(token) => req.bearer_auth(token),
+    }
+}
+
+fn base(http: &reqwest::Client, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+    http.request(method, url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+}
+
+/// A client for writes: no redirects, so a write never lands anywhere but the URL that was checked.
+pub fn write_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent("twix")
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+}
+
+// Below, errors are text for the editor: GitHub's status and message, or a URL-less network error.
+
+fn net(e: reqwest::Error) -> String {
+    e.without_url().to_string()
+}
+
+/// Status and GitHub's own message, e.g. "403 Forbidden: Resource not accessible by integration".
+async fn describe(res: reqwest::Response) -> String {
+    let status = res.status();
+    let message = res
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("message")?.as_str().map(str::to_string));
+    match message {
+        Some(m) => format!("{status}: {m}"),
+        None => status.to_string(),
+    }
+}
+
+/// Sends `req`; a non-2xx answer is an error.
+async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+    let res = req.send().await.map_err(net)?;
+    if !res.status().is_success() {
+        return Err(describe(res).await);
+    }
+    Ok(res)
+}
+
+/// A GET's JSON; any non-2xx answer is an error.
+pub async fn get_json<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    auth: Auth<'_>,
+) -> Result<T, String> {
+    let res = send(request(http, reqwest::Method::GET, url, auth)).await?;
+    res.json().await.map_err(net)
+}
+
+/// A GET's JSON; None for 404, or 422 (GitHub's answer for an unknown commit).
+pub async fn get_optional<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    auth: Auth<'_>,
+) -> Result<Option<T>, String> {
+    let res = request(http, reqwest::Method::GET, url, auth)
+        .send()
+        .await
+        .map_err(net)?;
+    if matches!(
+        res.status(),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return Ok(None);
+    }
+    if !res.status().is_success() {
+        return Err(describe(res).await);
+    }
+    res.json().await.map(Some).map_err(net)
+}
+
+/// For a `get_optional` that must find something.
+pub fn found<T>(v: Option<T>) -> Result<T, String> {
+    v.ok_or_else(|| "404 Not Found".to_string())
+}
+
+/// Every write goes through here, always with the editor's own token.
+pub async fn write(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, String> {
+    send(request(http, method, url, Auth::User(token)).json(body)).await
+}
+
+/// `write`, parsing GitHub's JSON answer.
+pub async fn write_json<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> Result<T, String> {
+    let res = write(http, method, url, token, body).await?;
+    res.json().await.map_err(net)
+}
+
+pub struct RepoInfo {
+    pub default_branch: String,
+    /// Whether the token's user may push; false without a user token.
+    pub push: bool,
+    /// Whether the token's user may close PRs: triage or more.
+    pub triage: bool,
+}
+
+pub async fn repo_info(
+    http: &reqwest::Client,
+    api: &str,
+    auth: Auth<'_>,
+) -> Result<RepoInfo, String> {
+    #[derive(Deserialize)]
+    struct Repo {
+        default_branch: String,
+        permissions: Option<Permissions>,
+    }
+    #[derive(Deserialize)]
+    struct Permissions {
+        #[serde(default)]
+        admin: bool,
+        #[serde(default)]
+        maintain: bool,
+        #[serde(default)]
+        push: bool,
+        #[serde(default)]
+        triage: bool,
+    }
+    let repo: Repo = found(get_optional(http, &format!("{api}/repos/{}", repo()), auth).await?)?;
+    let p = repo.permissions;
+    Ok(RepoInfo {
+        default_branch: repo.default_branch,
+        push: p.as_ref().is_some_and(|p| p.push),
+        triage: p.is_some_and(|p| p.admin || p.maintain || p.push || p.triage),
+    })
+}
+
+/// A pull request as the REST API returns it.
+#[derive(Debug, Deserialize)]
+pub struct Pr {
+    pub number: i32,
+    pub title: String,
+    pub html_url: String,
+    /// Open or closed: REST reports merged PRs as closed.
+    pub state: PrState,
+    /// None for a deleted account.
+    pub user: Option<User>,
+    pub created_at: DateTime<Utc>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub head: Head,
+    pub base: Base,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct User {
+    pub login: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Head {
+    pub sha: String,
+    #[serde(rename = "ref")]
+    pub branch: String,
+    /// None when the fork was deleted.
+    pub repo: Option<Repo>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Base {
+    pub repo: Repo,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Repo {
+    pub full_name: String,
+}
+
+impl Pr {
+    /// GitHub shows deleted accounts as "ghost".
+    pub fn author(&self) -> &str {
+        self.user.as_ref().map_or("ghost", |u| &u.login)
+    }
+
+    /// Whether it merges into the TWIR repo.
+    pub fn in_repo(&self) -> bool {
+        self.base.repo.full_name.eq_ignore_ascii_case(repo())
+    }
+}
+
+fn get(state: &AppState, url: &str) -> reqwest::RequestBuilder {
+    request(&state.http, reqwest::Method::GET, url, Auth::Public)
+}
+
+/// GET of public data, parsed as JSON.
+pub async fn json<T: DeserializeOwned>(state: &AppState, url: &str) -> Result<T> {
+    Ok(get(state, url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
+/// None when unchanged since `etag`; otherwise the response and its new ETag.
+pub async fn get_if_changed(
+    state: &AppState,
+    url: &str,
+    etag: Option<&str>,
+) -> Result<Option<(reqwest::Response, Option<String>)>> {
+    let mut req = get(state, url);
+    if let Some(etag) = etag {
+        req = req.header("If-None-Match", etag);
+    }
+    let res = req.send().await?;
+    if res.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(None);
+    }
+    let res = res.error_for_status()?;
+    let etag = res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok(Some((res, etag)))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        Json,
+        http::StatusCode,
+        response::{IntoResponse, Response},
+    };
+    use serde_json::json;
+
+    use super::{TokenAnswer, token_answer};
+    use crate::github_mock;
+
+    async fn answer(respond: fn() -> Response) -> (TokenAnswer, Option<String>) {
+        let (api, log) = github_mock::serve(move |_, _| respond()).await;
+        let answer = token_answer(&reqwest::Client::new(), &api, "t0ken").await;
+        let auth = log.lock().unwrap()[0].auth.clone();
+        (answer, auth)
+    }
+
+    #[tokio::test]
+    async fn token_check_tells_rejection_from_rate_limit() {
+        let (a, auth) = answer(|| Json(json!({ "full_name": "x" })).into_response()).await;
+        assert_eq!(a, TokenAnswer::Accepted);
+        assert_eq!(auth.as_deref(), Some("Bearer t0ken"));
+
+        let (a, _) = answer(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "message": "Bad credentials" })),
+            )
+                .into_response()
+        })
+        .await;
+        assert_eq!(
+            a,
+            TokenAnswer::Rejected("401 Unauthorized: Bad credentials".into())
+        );
+
+        // rust-lang's enterprise refuses tokens that live longer than a year.
+        let (a, _) = answer(|| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "message": "lifetime too long" })),
+            )
+                .into_response()
+        })
+        .await;
+        assert_eq!(
+            a,
+            TokenAnswer::Rejected("403 Forbidden: lifetime too long".into())
+        );
+
+        let (a, _) = answer(|| {
+            (
+                StatusCode::FORBIDDEN,
+                [("x-ratelimit-remaining", "0")],
+                "rate limited",
+            )
+                .into_response()
+        })
+        .await;
+        assert_eq!(a, TokenAnswer::Unknown);
+
+        let (a, _) = answer(|| StatusCode::BAD_GATEWAY.into_response()).await;
+        assert_eq!(a, TokenAnswer::Unknown);
+    }
+}

@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}{{ title }} · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("archive", me.can_edit()) %}{% endcall %}
+{% call m::archive_tabs("issues") %}{% endcall %}
+<div class="page-head">
+  <h1>{{ title }} <span class="sub">{{ date }} · Updates from Rust Community</span></h1>
+  {% if let Some(url) = live_url %}
+  <a class="button small" href="{{ url }}" target="_blank" rel="noopener">Open live issue ↗</a>
+  {% endif %}
+</div>
+
+<nav class="issue-nav">
+  {% if let Some(p) = prev %}<a href="/community/issues/{{ p.id }}">← {{ p.label }}</a>{% else %}<span></span>{% endif %}
+  <a href="/community/issues">All issues</a>
+  {% if let Some(n) = next %}<a href="/community/issues/{{ n.id }}">{{ n.label }} →</a>{% else %}<span></span>{% endif %}
+</nav>
+
+{% if groups.is_empty() %}
+<section class="card"><p class="muted">No community links were found in this issue.</p></section>
+{% endif %}
+
+{% for group in groups %}
+<section class="group">
+  <h2>{{ group.name }} <span class="count">{{ group.items.len() }}</span></h2>
+  <div class="list">
+  {% for e in group.items %}
+  <article class="entry" id="item-{{ e.item.id }}">
+    <div class="entry-body">
+      <a class="entry-title" href="/community/items/{{ e.item.id }}">{% if !e.item.tags.is_empty() %}<span class="tags">{{ e.item.tags }}</span> {% endif %}{{ e.item.title }}</a>
+      <div class="meta">
+        <span>{{ e.item.domain }}</span>
+        {% if let Some(a) = e.item.author_github %}<span>@{{ a }}</span>{% endif %}
+        {% if let Some(a) = e.approver %}<span>approved by <a href="/community/contributors/{{ a }}">@{{ a }}</a></span>{% endif %}
+      </div>
+    </div>
+    <a class="out" href="{{ e.item.url }}" target="_blank" rel="noopener noreferrer" title="Open post" aria-label="Open post">↗</a>
+  </article>
+  {% endfor %}
+  </div>
+</section>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,8 @@
+<a href="/community" {% if area == "community" %}class="active" aria-current="true"{% endif %}>Community updates</a>
+<a href="/users" {% if area == "users" %}class="active" aria-current="true"{% endif %}>Users</a>
+{% if me.is_admin() %}<a href="/admin" {% if area == "admin" %}class="active" aria-current="true"{% endif %}>Admin</a>{% endif %}
+{% if crate::github::token_rejected().is_some() %}{% if me.is_admin() %}<a class="token-warn" href="/admin#github-token">GitHub token rejected</a>{% else %}<span class="token-warn" title="GitHub data refreshes only every 10 minutes until an admin replaces the server's GitHub token.">GitHub token rejected</span>{% endif %}{% endif %}
+<span class="muted who">@{{ me.github_login }}</span>
+<form method="post" action="/logout">
+  <button type="submit" class="link">Sign out</button>
+</form>

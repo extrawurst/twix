@@ -1,0 +1,1 @@
+Thanks for sending this in, {author}! It didn't make it into the community section this time, so I'm closing this PR. That's no judgement on the post, and we're happy to see more suggestions from you in the future!

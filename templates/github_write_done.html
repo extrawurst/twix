@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block title %}{{ heading }} · twix{% endblock %}
+{% block nav %}{% let area = "community" %}{% include "nav.html" %}{% endblock %}
+{% block content %}
+{% call m::community_nav("draft", me.can_edit()) %}{% endcall %}
+<div class="page-head">
+  <h1>{{ heading }}</h1>
+</div>
+{% let (before, pr, after) = self.message_parts() %}
+<p class="notice {{ tone }}">{{ before }}{% if let Some((text, url)) = pr %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ text }}</a>{% endif %}{{ after }}</p>
+<p>
+  {% for (url, text) in links %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ text }}</a> · {% endfor %}
+  <a href="{{ back }}">Back to the draft</a>
+</p>
+{% endblock %}

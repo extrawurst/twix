@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}twix · this week in x{% endblock %}
+{# Analytics on the public page only: no third-party script where editors can act. #}
+{% block head %}<script src="https://cdn.usefathom.com/script.js" data-site="HWTFRFXQ" defer></script>{% endblock %}
+{% block nav %}{% if let Some(me) = me %}{% let area = "" %}{% include "nav.html" %}{% else %}<a class="button small" href="/auth/github">Sign in with GitHub</a>{% endif %}{% endblock %}
+{% block content %}
+<section class="landing">
+  <div class="landing-hero">
+    {% include "logo.html" %}
+    <h1>twix</h1>
+    <p class="expand">this week in x</p>
+    <p class="pitch">The editors' desk for <a href="https://this-week-in-rust.org/">This Week in Rust</a>: collect links, catch duplicates, vote, export.</p>
+    {% if me.is_none() %}<a class="button" href="/auth/github">Sign in with GitHub</a>{% endif %}
+  </div>
+
+  <div class="boxes">
+    <section class="card box">
+    <h2>Today</h2>
+    <ul class="features">
+      <li>Submit links: cleaned, deduplicated, categorized</li>
+      <li>Track record for every domain and contributor</li>
+      <li>Editors vote; one deny keeps a link out</li>
+      <li>Git is the source of truth: import and export markdown</li>
+    </ul>
+    </section>
+    <section class="card box">
+    <h2>Next</h2>
+    <ul class="features">
+      <li>AI-content check using Pangram API</li>
+      <li>Manage community PRs</li>
+    </ul>
+    </section>
+  </div>
+
+  {% if me.is_some() %}
+  <section class="card app-check" id="github-app">
+    <h2>GitHub App on <a href="https://github.com/{{ crate::github::repo() }}" target="_blank" rel="noopener noreferrer">{{ crate::github::repo() }}</a></h2>
+    {% if check_failed %}<p class="notice error">The check failed: GitHub didn't answer in time or refused. Try again in a moment.</p>{% endif %}
+    {% let owner = crate::github::owner() %}
+    <dl class="app-facts">
+      <dt>Installed</dt>
+      <dd>{% if let Some(d) = app %}{% if let Some(i) = d.install %}on {{ owner }}, {% if i.selection == "all" %}all repositories{% else %}selected repositories{% endif %}{% if !i.repo_included %}, <span class="bad">but not this one</span>{% endif %}
+        {% else %}<span class="bad">not on {{ owner }}</span>{% if !d.seen_on.is_empty() %} (seen on: {{ d.seen_on.join(", ") }}){% endif %}{% endif %}{% else %}<span class="unknown">?</span>{% endif %}</dd>
+      <dt>Permissions</dt>
+      <dd>{% if let Some(d) = app %}{% if let Some(i) = d.install %}{% for (name, lvl) in i.permissions %}{% if !loop.first %} · {% endif %}{{ name }}: {{ lvl }}{% endfor %}{% else %}none{% endif %}{% else %}<span class="unknown">?</span>{% endif %}</dd>
+    </dl>
+    <table class="app-features">
+      {% for (f, missing) in features %}
+      <tr>
+        {% match missing %}
+        {% when None %}<td class="unknown">?</td>
+        {% when Some(m) %}<td class="{% if m.is_empty() %}good{% else %}bad{% endif %}">{% if m.is_empty() %}✓{% else %}✗{% endif %}</td>
+        {% endmatch %}
+        <td>{{ f.name }}{% if f.planned %} <span class="muted small">(planned)</span>{% endif %}
+          {% if let Some(m) = missing %}{% if !m.is_empty() %}<br><span class="muted small">Missing: {{ m.join(", ") }}</span>{% endif %}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% if !fresh %}<p class="muted small">{% if let Some(d) = app %}Last checked {{ checked_ago }} by @{{ d.checked_by }}.{% else %}Not checked yet.{% endif %}
+      {% if let Some(me) = me %}{% if !me.can_edit() %}Editors and admins can run the check.{% endif %}{% endif %}</p>{% endif %}
+    {% if let Some(me) = me %}{% if me.can_edit() && !fresh %}
+    <form method="post" action="/github-app/check">
+      <button class="button small" type="submit">Check now</button>
+      <span class="muted small">Also runs at every sign-in. Check now signs you in with GitHub again.</span>
+    </form>
+    {% endif %}{% endif %}
+  </section>
+  {% endif %}
+
+  <p class="fineprint muted">Contains no chocolate.</p>
+</section>
+{% endblock %}
