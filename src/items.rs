@@ -31,7 +31,7 @@ struct ItemView {
     submitters: Vec<(String, store::SubmitterStats)>,
     /// When it was proposed: added here, or its PR opened. None for plain repo imports,
     /// whose only date would be the import run.
-    when: Option<String>,
+    when: Option<Stamp>,
 }
 
 impl ItemView {
@@ -57,7 +57,7 @@ struct PrGroup {
     title: String,
     author: String,
     record: store::SubmitterStats,
-    opened: String,
+    opened: Stamp,
     /// The already published issue this PR still adds to.
     stale_for: Option<String>,
     links: Vec<PrLinkView>,
@@ -231,19 +231,15 @@ pub async fn index(
         .filter(|r| filter.matches(r.mine, r.accepted_by.as_deref(), r.denied_by.as_deref()))
         .map(|r| lookups.item_view(r))
         .collect();
-    // The issue's section order; categories the repo no longer uses last.
-    items.sort_by_key(|i| {
-        CATEGORIES
-            .iter()
-            .position(|c| *c == i.row.category)
-            .unwrap_or(CATEGORIES.len())
-    });
+    // Newest first; undated repo imports last.
+    items.sort_by_key(|i| std::cmp::Reverse(i.when.as_ref().map(|w| w.at)));
     let pr_links: Vec<PrLinkView> = pr_rows
         .into_iter()
         .filter(|r| filter.matches(r.mine, r.accepted_by.as_deref(), r.denied_by.as_deref()))
         .map(|r| lookups.pr_link_view(r))
         .collect();
-    let open_prs = lookups.group_by_pr(pr_links);
+    let mut open_prs = lookups.group_by_pr(pr_links);
+    open_prs.sort_by_key(|g| std::cmp::Reverse(g.opened.at));
     crate::open_prs::refresh_if_stale(&state);
     let synced = state.open_prs.checked().map(|t| {
         (
@@ -361,7 +357,7 @@ impl Lookups {
             via.as_ref().and_then(|v| v.proposed_at)
         };
         ItemView {
-            when: when.map(|t| t.date_naive().to_string()),
+            when: when.map(Stamp::of),
             domain_record: record(self.domain_stats.get(&r.domain), 1),
             author_record: record(
                 r.author_github
@@ -408,7 +404,7 @@ impl Lookups {
                     title: r.pr_title.clone(),
                     author: r.pr_author.clone(),
                     record: self.submitter(&r.pr_author),
-                    opened: r.pr_created_at.date_naive().to_string(),
+                    opened: Stamp::of(r.pr_created_at),
                     stale_for: r.stale_for.clone(),
                     links: vec![view],
                 }),
@@ -419,11 +415,29 @@ impl Lookups {
 }
 
 pub fn ago(d: chrono::TimeDelta) -> String {
+    let plural = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
     match d.num_seconds() {
-        s if s < 60 => format!("{s} s ago"),
-        s if s < 2 * 3600 => format!("{} min ago", s / 60),
-        s if s < 2 * 86400 => format!("{} h ago", s / 3600),
-        s => format!("{} days ago", s / 86400),
+        s if s < 60 => "seconds ago".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86400 => plural(s / 3600, "hour"),
+        s => plural(s / 86400, "day"),
+    }
+}
+
+/// A card's time: relative, with the exact UTC time on hover or tap.
+pub struct Stamp {
+    at: chrono::DateTime<chrono::Utc>,
+    pub ago: String,
+    pub exact: String,
+}
+
+impl Stamp {
+    fn of(t: chrono::DateTime<chrono::Utc>) -> Self {
+        Self {
+            at: t,
+            ago: ago(chrono::Utc::now() - t),
+            exact: t.format("%Y-%m-%d %H:%M UTC").to_string(),
+        }
     }
 }
 
@@ -961,4 +975,27 @@ pub async fn pr_link_edit_save(
     store::update_pr_link(&mut conn, id, &edit, editor.id).await?;
     tracing::info!(by = %editor.github_login, id, "PR link edited");
     Ok(Redirect::to(&format!("/community#pr-link-{id}")).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ago;
+    use chrono::TimeDelta;
+
+    #[test]
+    fn ago_picks_the_largest_whole_unit() {
+        for (secs, want) in [
+            (0, "seconds ago"),
+            (59, "seconds ago"),
+            (60, "1 min ago"),
+            (3599, "59 min ago"),
+            (3600, "1 hour ago"),
+            (2 * 3600, "2 hours ago"),
+            (86399, "23 hours ago"),
+            (86400, "1 day ago"),
+            (3 * 86400, "3 days ago"),
+        ] {
+            assert_eq!(ago(TimeDelta::seconds(secs)), want, "{secs}s");
+        }
+    }
 }

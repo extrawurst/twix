@@ -38,7 +38,7 @@
       <a class="src" href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr.number }}" target="_blank" rel="noopener noreferrer" title="{{ pr.title }}"><b>PR #{{ pr.number }}</b></a>
       {% call m::submitter(pr.author, pr.record) %}{% endcall %}
       {% if let Some(i) = pr.stale_for %}<span class="pr-open-warn" title="This PR adds to an issue that's already out: close it or ask for a rebase onto the current draft.">for {{ i }}, already published</span>{% endif %}
-      <span class="when">{{ pr.opened }}</span>
+      <time class="when tip" tabindex="0" data-tip="{{ pr.opened.exact }}">{{ pr.opened.ago }}</time>
       <span class="acts">{% if me.can_edit() && can_close %}<a href="/community/prs/{{ pr.number }}/close" title="Close this PR with a standard response, after you confirm">Close…</a>{% endif %}</span>
     </div>
     {% for link in pr.links %}
@@ -80,7 +80,7 @@
       {% else if let Some(v) = item.via %}{% if let Some(pr) = v.pr_number %}<a class="src" href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr }}" target="_blank" rel="noopener noreferrer"><b>PR #{{ pr }}</b></a>{% else %}<b class="src">From the repo</b>{% endif %}{% for (s, r) in item.submitters %}{% call m::submitter(s, r) %}{% endcall %}{% endfor %}
       {% else %}<b class="src">From the repo</b>
       {% endif %}
-      {% if let Some(w) = item.when %}<span class="when">{{ w }}</span>{% endif %}
+      {% if let Some(w) = item.when %}<time class="when tip" tabindex="0" data-tip="{{ w.exact }}">{{ w.ago }}</time>{% endif %}
       <span class="acts"><a href="/community/items/{{ item.row.id }}">Details</a>{% if me.can_edit() %} · <a href="/community/items/{{ item.row.id }}/edit">Edit</a>{% endif %}</span>
     </div>
     <article class="entry{% if item.row.denied_by.is_some() %} excluded{% endif %}" id="item-{{ item.row.id }}">
