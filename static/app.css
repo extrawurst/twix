@@ -402,6 +402,8 @@ button.link.danger { color: var(--no); }
   pointer-events: none;
 }
 .tip:focus { outline: none; }
+/* Card times sit at the right edge: open their tip leftwards. */
+.when.tip::after { left: auto; right: 0; }
 
 /* ---------- logo + landing ---------- */
 .brand .logo { width: 2.2rem; height: auto; }
