@@ -436,7 +436,7 @@ impl Stamp {
         Self {
             at: t,
             ago: ago(chrono::Utc::now() - t),
-            exact: t.format("%Y-%m-%d %H:%M").to_string(),
+            exact: t.format("%Y-%m-%d %H:%M UTC").to_string(),
         }
     }
 }
