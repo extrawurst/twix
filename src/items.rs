@@ -231,19 +231,15 @@ pub async fn index(
         .filter(|r| filter.matches(r.mine, r.accepted_by.as_deref(), r.denied_by.as_deref()))
         .map(|r| lookups.item_view(r))
         .collect();
-    // The issue's section order; categories the repo no longer uses last.
-    items.sort_by_key(|i| {
-        CATEGORIES
-            .iter()
-            .position(|c| *c == i.row.category)
-            .unwrap_or(CATEGORIES.len())
-    });
+    // Newest first; undated repo imports last.
+    items.sort_by_key(|i| std::cmp::Reverse(i.when.as_ref().map(|w| w.at)));
     let pr_links: Vec<PrLinkView> = pr_rows
         .into_iter()
         .filter(|r| filter.matches(r.mine, r.accepted_by.as_deref(), r.denied_by.as_deref()))
         .map(|r| lookups.pr_link_view(r))
         .collect();
-    let open_prs = lookups.group_by_pr(pr_links);
+    let mut open_prs = lookups.group_by_pr(pr_links);
+    open_prs.sort_by_key(|g| std::cmp::Reverse(g.opened.at));
     crate::open_prs::refresh_if_stale(&state);
     let synced = state.open_prs.checked().map(|t| {
         (
@@ -430,6 +426,7 @@ pub fn ago(d: chrono::TimeDelta) -> String {
 
 /// A card's time: relative, with the exact UTC time on hover or tap.
 pub struct Stamp {
+    at: chrono::DateTime<chrono::Utc>,
     pub ago: String,
     pub exact: String,
 }
@@ -437,6 +434,7 @@ pub struct Stamp {
 impl Stamp {
     fn of(t: chrono::DateTime<chrono::Utc>) -> Self {
         Self {
+            at: t,
             ago: ago(chrono::Utc::now() - t),
             exact: t.format("%Y-%m-%d %H:%M").to_string(),
         }
