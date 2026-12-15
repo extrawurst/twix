@@ -443,7 +443,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
         <section class="card">
           <h3><span class="num">2</span> Submit link</h3>
           <ul>
-            <li>Cleans up the URL and fetches the title.</li>
+            <li>Cleans up the URL and fetches the title, minus the site or author name around it.</li>
             <li>Checks the link against every issue, every PR that didn't make it, and the open PRs.</li>
             <li>Guesses the category from the author's history first, then from the site's, and falls back to keywords.</li>
             <li>Adds an <code>items</code> row to the current draft.</li>
