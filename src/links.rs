@@ -137,11 +137,16 @@ pub(crate) fn title(html: &str, domain: &str) -> Option<String> {
     let full = clean(meta(html, "og:title").or_else(plain)?);
     // GitHub titles read "GitHub - owner/repo: description".
     let full = full.strip_prefix("GitHub - ").unwrap_or(&full).to_string();
-    let site = Site::new(meta(html, "og:site_name").map(clean).as_deref(), domain);
-    // The JSON-LD headline is the most reliable, so it goes first.
+    let mut site = Site::new(meta(html, "og:site_name").map(clean).as_deref(), domain);
+    site.author = meta(html, "author")
+        .map(|a| squash(&clean(a)))
+        .filter(|a| !a.is_empty());
+    // The JSON-LD headline is the most reliable, so it goes first. Some blogs have no <h1>
+    // and put the post title in the first <h2>.
     let text = headline(html)
         .and_then(|h| confirmed(&full, &[h], &site))
-        .or_else(|| confirmed(&full, &h1s(html, &lower), &site))
+        .or_else(|| confirmed(&full, &headings(html, &lower, "h1"), &site))
+        .or_else(|| confirmed(&full, &headings(html, &lower, "h2"), &site))
         .unwrap_or_else(|| strip_site(&full, &site));
     (!text.is_empty()).then_some(text)
 }
@@ -157,17 +162,18 @@ fn headline(html: &str) -> Option<String> {
     Some(clean(&value)).filter(|v| !v.is_empty())
 }
 
-/// Text of the first few `<h1>`s; one may be the site's logo, so all are candidates.
-fn h1s(html: &str, lower: &str) -> Vec<String> {
+/// Text of the first few `<h1>`s (or `<h2>`s); one may be the site's logo, so all are candidates.
+fn headings(html: &str, lower: &str, tag: &str) -> Vec<String> {
+    let (open_tag, close_tag) = (format!("<{tag}"), format!("</{tag}>"));
     let mut found = Vec::new();
     let mut from = 0;
     while found.len() < 5
-        && let Some(open) = lower[from..].find("<h1").map(|i| i + from)
+        && let Some(open) = lower[from..].find(&open_tag).map(|i| i + from)
     {
         let Some(start) = lower[open..].find('>').map(|i| i + open + 1) else {
             break;
         };
-        let Some(end) = lower[start..].find("</h1>").map(|i| i + start) else {
+        let Some(end) = lower[start..].find(&close_tag).map(|i| i + start) else {
             break;
         };
         let mut text = String::new();
@@ -203,6 +209,8 @@ struct Site {
     /// The domain's name: "zed.dev" → "zed", "blog.rust-lang.org" → "rustlang".
     name: String,
     declared: Option<String>,
+    /// `<meta name="author">`, matched whole: "Interview with Jane Doe" mustn't count.
+    author: Option<String>,
 }
 
 impl Site {
@@ -216,6 +224,7 @@ impl Site {
                     .unwrap_or(domain),
             ),
             declared: declared.map(squash).filter(|s| !s.is_empty()),
+            author: None,
         }
     }
 
@@ -226,6 +235,7 @@ impl Site {
                 .declared
                 .as_ref()
                 .is_some_and(|s| seg.contains(s.as_str()) || s.contains(&seg))
+                || self.author.as_ref() == Some(&seg)
                 || (self.name.len() >= 3 && seg.contains(&self.name)))
     }
 }
@@ -457,6 +467,29 @@ mod tests {
         assert_eq!(
             title(&html, "zed.dev").as_deref(),
             Some("GPUI Has Its Own Repository")
+        );
+        // No <h1>: the post title is the first <h2> (blog.rust-lang.org/inside-rust).
+        let html = page(
+            "Leadership Council update (December 2026) | Inside Rust Blog",
+            "<h2>Leadership Council update (December 2026)</h2><h2>Meeting minutes</h2>",
+        );
+        assert_eq!(
+            title(&html, "blog.rust-lang.org").as_deref(),
+            Some("Leadership Council update (December 2026)")
+        );
+        // A script-rendered page with only the author's name to go on.
+        let html = r#"<head><meta name="author" content="Renz Frederick P. Bañas" />
+            <title>Should you join the Rustaceans? — Renz Frederick P. Bañas</title></head>"#;
+        assert_eq!(
+            title(html, "d3nzus.github.io").as_deref(),
+            Some("Should you join the Rustaceans?")
+        );
+        // The author must be the whole segment, not just mentioned in it.
+        let html = r#"<head><meta name="author" content="Jane Doe" />
+            <title>Interview with Jane Doe | Notes</title></head>"#;
+        assert_eq!(
+            title(html, "x.org").as_deref(),
+            Some("Interview with Jane Doe | Notes")
         );
         // A headline spanning a separator.
         let html = page("Part 1 - Parsing | Notes", "<h1>Part 1 - Parsing</h1>");
