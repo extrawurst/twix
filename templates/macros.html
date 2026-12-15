@@ -113,6 +113,20 @@
 </form>
 {% endmacro %}
 
+{# Card bar toggle, private to the viewing editor. `kind` is the route: "items" or "prs". #}
+{% macro collapse(kind, id, collapsed, back) %}
+<form method="post" action="/community/{{ kind }}/{{ id }}/collapse" class="collapse">
+  <input type="hidden" name="collapse" value="{{ !collapsed }}">
+  <input type="hidden" name="back" value="{{ back }}">
+  <button class="collapse-btn{% if collapsed %} on{% endif %}" title="Only changes your own view; votes stay">{% if collapsed %}Expand{% else %}Collapse{% endif %}</button>
+</form>
+{% endmacro %}
+
+{# The collapsed form of an entry: one muted line with everyone's votes, names on tap. #}
+{% macro collapsed_line(v) %}
+<div class="entry-body">{% if let Some(a) = v.row.accepted_by %}<span class="yes tip" tabindex="0" data-tip="✓ {{ a }}">✓</span>{% endif %}{% if let Some(d) = v.row.denied_by %}<span class="no tip" tabindex="0" data-tip="✗ {{ d }}">✗</span>{% endif %}<a class="entry-title" href="{{ v.row.url }}" target="_blank" rel="noopener noreferrer">{{ v.row.title }}</a></div>
+{% endmacro %}
+
 {# Category radios plus author and tags, shared by the submit check and the edit page. #}
 {% macro link_fields(form, suggestion) %}
   <fieldset class="choices">

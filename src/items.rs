@@ -63,6 +63,13 @@ struct PrGroup {
     links: Vec<PrLinkView>,
 }
 
+impl PrGroup {
+    /// Collapsed once all its links are; a link added later opens the card again.
+    fn collapsed(&self) -> bool {
+        self.links.iter().all(|l| l.row.collapsed)
+    }
+}
+
 /// Draft list filters.
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -448,19 +455,38 @@ pub struct RateForm {
 }
 
 impl RateForm {
-    /// Back to the voting page at `anchor`; only local paths, so it can't redirect off-site.
     fn redirect(&self, anchor: &str) -> Response {
-        let back = self
-            .back
-            .as_deref()
-            .filter(|b| {
-                b.starts_with('/')
-                    && !b.starts_with("//")
-                    && !b.contains(|c: char| c == '\\' || c.is_control())
-            })
-            .unwrap_or("/community");
-        Redirect::to(&format!("{back}#{anchor}")).into_response()
+        back_to(self.back.as_deref(), anchor)
     }
+}
+
+#[derive(Deserialize)]
+pub struct CollapseForm {
+    /// The state wanted, not a toggle, so a double click can't flip it back.
+    collapse: bool,
+    /// Only the no-JS form sends it; the script's background save gets a 204.
+    back: Option<String>,
+}
+
+impl CollapseForm {
+    fn respond(&self, anchor: &str) -> Response {
+        match &self.back {
+            Some(b) => back_to(Some(b), anchor),
+            None => axum::http::StatusCode::NO_CONTENT.into_response(),
+        }
+    }
+}
+
+/// Back to the draft page at `anchor`; only local paths, so it can't redirect off-site.
+fn back_to(back: Option<&str>, anchor: &str) -> Response {
+    let back = back
+        .filter(|b| {
+            b.starts_with('/')
+                && !b.starts_with("//")
+                && !b.contains(|c: char| c == '\\' || c.is_control())
+        })
+        .unwrap_or("/community");
+    Redirect::to(&format!("{back}#{anchor}")).into_response()
 }
 
 /// The PR locking the draft's voting right now: our section PR, or an editor's own one.
@@ -516,6 +542,30 @@ pub async fn rate(
         store::toggle_vote(&mut conn, VoteOn::Item(id), editor.id, form.verdict).await?;
     }
     Ok(form.redirect(&format!("item-{id}")))
+}
+
+/// Private to the editor, so it works even while voting is locked.
+pub async fn collapse(
+    State(state): State<AppState>,
+    CanEdit(editor): CanEdit,
+    Path(id): Path<i32>,
+    Form(form): Form<CollapseForm>,
+) -> Result<Response, AppError> {
+    let mut conn = state.pool.get().await?;
+    store::set_item_collapsed(&mut conn, id, editor.id, form.collapse).await?;
+    Ok(form.respond(&format!("item-{id}")))
+}
+
+/// A whole PR card: all its open links.
+pub async fn collapse_pr(
+    State(state): State<AppState>,
+    CanEdit(editor): CanEdit,
+    Path(number): Path<i32>,
+    Form(form): Form<CollapseForm>,
+) -> Result<Response, AppError> {
+    let mut conn = state.pool.get().await?;
+    store::set_pr_collapsed(&mut conn, number, editor.id, form.collapse).await?;
+    Ok(form.respond(&format!("pr-{number}")))
 }
 
 // ---------- submission ----------
@@ -979,8 +1029,29 @@ pub async fn pr_link_edit_save(
 
 #[cfg(test)]
 mod tests {
-    use super::ago;
+    use super::{ago, back_to};
     use chrono::TimeDelta;
+
+    #[test]
+    fn back_to_stays_on_site() {
+        let to = |back| {
+            let r = back_to(back, "item-1");
+            r.headers()["location"].to_str().unwrap().to_owned()
+        };
+        assert_eq!(
+            to(Some("/community?f=unrated")),
+            "/community?f=unrated#item-1"
+        );
+        for bad in [
+            None,
+            Some("https://evil.example"),
+            Some("//evil.example"),
+            Some("/\\evil"),
+            Some("/a\nb"),
+        ] {
+            assert_eq!(to(bad), "/community#item-1", "{bad:?}");
+        }
+    }
 
     #[test]
     fn ago_picks_the_largest_whole_unit() {

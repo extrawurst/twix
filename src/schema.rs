@@ -88,6 +88,22 @@ diesel::joinable!(ratings -> items (item_id));
 diesel::joinable!(ratings -> users (editor_id));
 diesel::joinable!(pr_link_ratings -> pr_links (pr_link_id));
 diesel::joinable!(pr_link_ratings -> users (editor_id));
+
+diesel::table! {
+    item_skips (item_id, editor_id) {
+        item_id -> Int4,
+        editor_id -> Int4,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    pr_link_skips (pr_link_id, editor_id) {
+        pr_link_id -> Int4,
+        editor_id -> Int4,
+        created_at -> Timestamptz,
+    }
+}
 diesel::allow_tables_to_appear_in_same_query!(
     users,
     issues,

@@ -223,6 +223,9 @@ pub struct DraftItem {
     pub denied_by: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     pub mine: Option<Verdict>,
+    /// The viewing editor collapsed it.
+    #[diesel(sql_type = Bool)]
+    pub collapsed: bool,
     #[diesel(sql_type = Timestamptz)]
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -233,6 +236,8 @@ pub async fn draft_items(conn: &mut Conn, issue_id: i32, editor_id: i32) -> Resu
                 it.author_github, se.github_login AS submitted_by,
                 ee.github_login AS edited_by,
                 {},
+                EXISTS (SELECT 1 FROM item_skips s
+                        WHERE s.item_id = it.id AND s.editor_id = $2) AS collapsed,
                 it.created_at
          FROM items it
          LEFT JOIN users se ON se.id = it.submitted_by
@@ -271,7 +276,8 @@ pub enum VoteOn {
     PrLink(i32),
 }
 
-/// Pressing the active verdict again clears it; the other one replaces it.
+/// Pressing the active verdict again clears it; the other one replaces it. A vote also
+/// collapses the entry for the voter, so rated cards get out of the way.
 pub async fn toggle_vote(
     conn: &mut Conn,
     on: VoteOn,
@@ -279,9 +285,9 @@ pub async fn toggle_vote(
     verdict: Verdict,
 ) -> Result<()> {
     // Fixed per variant, so safe to put into SQL.
-    let (table, col, id) = match on {
-        VoteOn::Item(id) => ("ratings", "item_id", id),
-        VoteOn::PrLink(id) => ("pr_link_ratings", "pr_link_id", id),
+    let (table, skips, col, id) = match on {
+        VoteOn::Item(id) => ("ratings", "item_skips", "item_id", id),
+        VoteOn::PrLink(id) => ("pr_link_ratings", "pr_link_skips", "pr_link_id", id),
     };
     conn.transaction::<_, anyhow::Error, _>(async |conn| {
         let cleared = diesel::sql_query(format!(
@@ -303,10 +309,37 @@ pub async fn toggle_vote(
             .bind::<Text, _>(verdict)
             .execute(conn)
             .await?;
+            diesel::sql_query(format!(
+                "INSERT INTO {skips} ({col}, editor_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+            ))
+            .bind::<Int4, _>(id)
+            .bind::<Int4, _>(editor_id)
+            .execute(conn)
+            .await?;
         }
         Ok(())
     })
     .await
+}
+
+/// Collapses or expands the item for this editor only. Idempotent, so repeated clicks can't drift.
+pub async fn set_item_collapsed(
+    conn: &mut Conn,
+    item_id: i32,
+    editor_id: i32,
+    on: bool,
+) -> Result<()> {
+    let sql = if on {
+        "INSERT INTO item_skips (item_id, editor_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM item_skips WHERE item_id = $1 AND editor_id = $2"
+    };
+    diesel::sql_query(sql)
+        .bind::<Int4, _>(item_id)
+        .bind::<Int4, _>(editor_id)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// id, url, url_key, domain, author_github, submitted_by

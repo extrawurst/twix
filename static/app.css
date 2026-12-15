@@ -246,6 +246,8 @@ details.fold:not([open]) > summary h2 { margin-bottom: 0; }
 
 .entry { display: flex; gap: .6rem; align-items: center; padding: .4rem .8rem; scroll-margin-top: 30vh; }
 .entry + .entry { border-top: 1px solid var(--line-soft); }
+/* The hidden collapsed line before a card's first entry mustn't add a second border. */
+.card-head + .entry.line + .entry { border-top: 0; }
 .entry:hover { background: var(--surface-2); }
 .entry-body { flex: 1; min-width: 0; }
 .entry-title { display: block; font-weight: 700; font-size: .95rem; line-height: 1.3; color: var(--fg); overflow-wrap: anywhere; }
@@ -287,6 +289,24 @@ details.fold:not([open]) > summary h2 { margin-bottom: 0; }
 .card-head .pill { display: inline-flex; gap: .35em; padding: 0 .4rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); font-size: .75rem; }
 
 .rate { display: flex; gap: .3rem; margin: 0; flex: none; }
+/* Both forms are rendered; .collapsed on the card picks one, so Collapse/Expand needs no reload. */
+.list:not(.collapsed) > .entry.line, .list.collapsed > .entry:not(.line) { display: none; }
+.entry.line { padding-top: .15rem; padding-bottom: .15rem; }
+.entry.line .entry-body { display: flex; gap: .4rem; color: var(--muted); font-size: .8rem; }
+/* Ellipsis on the title only: clipping the whole line would cut off the vote tips. */
+.entry.line .entry-title {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 400; font-size: inherit; color: inherit;
+}
+.entry.line .yes { color: var(--ok); font-weight: 700; }
+.entry.line .no { color: var(--no); font-weight: 700; }
+.card-head .collapse { margin: 0 0 0 .6rem; }
+.collapse-btn {
+  font: inherit; font-size: .72rem; line-height: 1.5; padding: 0 .45rem; cursor: pointer;
+  border: 1px solid var(--line); border-radius: 3px; background: var(--surface); color: var(--muted);
+}
+.collapse-btn:hover { border-color: var(--fg); color: var(--fg); }
+.collapse-btn.on { background: var(--head); color: var(--fg); }
 .vote {
   width: 1.75rem; height: 1.75rem;
   display: grid; place-items: center;

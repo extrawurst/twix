@@ -84,8 +84,8 @@ client follows no redirects. Only after GitHub accepted everything does twix rec
   every member route without a session and with a forged one.
 - Roles (`db::Role`), checked per handler by extractors in `src/auth.rs`:
   - `SignedIn`, any role. Readers can browse.
-  - `CanEdit`, editors and admins: vote, submit and edit draft links, close PRs, open the section
-    PR, run the GitHub App check.
+  - `CanEdit`, editors and admins: vote, collapse (only for themselves), submit
+    and edit draft links, close PRs, open the section PR, run the GitHub App check.
   - `IsAdmin`, admins only: manage users, run the import, start the PR scan.
 - Deactivating a user (`db::deactivate`, admins only, not yourself) takes effect on their next
   request. They can't sign in anymore and their votes stop counting. Their history stays.

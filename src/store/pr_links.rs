@@ -7,7 +7,7 @@ use anyhow::Result;
 use diesel::{
     dsl::{exists, not, now},
     prelude::*,
-    sql_types::{Int4, Nullable, Text, Timestamptz},
+    sql_types::{Bool, Int4, Nullable, Text, Timestamptz},
     upsert::excluded,
 };
 use diesel_async::{AsyncConnection, RunQueryDsl};
@@ -217,6 +217,13 @@ pub async fn carry_pr_votes(conn: &mut Conn) -> Result<usize> {
                           WHERE it.url_key = p.url_key AND NOT i.published)
          ), done AS (
             UPDATE pr_links SET votes_carried = true WHERE id IN (SELECT id FROM due)
+         ), collapsed AS (
+            INSERT INTO item_skips (item_id, editor_id)
+            SELECT it.id, s.editor_id FROM pr_link_skips s
+            JOIN due p ON p.id = s.pr_link_id
+            JOIN items it ON it.url_key = p.url_key
+            JOIN issues i ON i.id = it.issue_id AND NOT i.published
+            ON CONFLICT DO NOTHING
          )
          INSERT INTO ratings (item_id, editor_id, verdict, created_at)
          SELECT DISTINCT ON (it.id, r.editor_id) it.id, r.editor_id, r.verdict, r.created_at
@@ -264,6 +271,9 @@ pub struct OpenPrLink {
     pub denied_by: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     pub mine: Option<Verdict>,
+    /// The viewing editor collapsed it.
+    #[diesel(sql_type = Bool)]
+    pub collapsed: bool,
     /// "#682" when the PR adds to an issue that's already published.
     #[diesel(sql_type = Nullable<Text>)]
     pub stale_for: Option<String>,
@@ -276,6 +286,8 @@ pub async fn open_pr_links(conn: &mut Conn, editor_id: i32) -> Result<Vec<OpenPr
         "SELECT p.id, p.pr_number, p.pr_title, p.pr_author, p.pr_created_at, p.url, p.url_key,
                 p.domain, p.title, p.category, p.tags, p.author_github,
                 {},
+                EXISTS (SELECT 1 FROM pr_link_skips s
+                        WHERE s.pr_link_id = p.id AND s.editor_id = $1) AS collapsed,
                 (SELECT coalesce('#' || i.number, i.source_file) FROM issues i
                  WHERE i.source_file = p.draft_file AND i.published) AS stale_for,
                 (SELECT e.github_login FROM users e WHERE e.id = p.edited_by) AS edited_by
@@ -290,6 +302,29 @@ pub async fn open_pr_links(conn: &mut Conn, editor_id: i32) -> Result<Vec<OpenPr
     .bind::<Int4, _>(editor_id)
     .load(conn)
     .await?)
+}
+
+/// Collapses or expands every open link of the PR for this editor only.
+pub async fn set_pr_collapsed(
+    conn: &mut Conn,
+    pr_number: i32,
+    editor_id: i32,
+    on: bool,
+) -> Result<()> {
+    let sql = if on {
+        "INSERT INTO pr_link_skips (pr_link_id, editor_id)
+         SELECT id, $2 FROM pr_links WHERE pr_number = $1 AND pr_state = 'OPEN'
+         ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM pr_link_skips WHERE editor_id = $2
+           AND pr_link_id IN (SELECT id FROM pr_links WHERE pr_number = $1)"
+    };
+    diesel::sql_query(sql)
+        .bind::<Int4, _>(pr_number)
+        .bind::<Int4, _>(editor_id)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// What an editor can change on a contributor's link. The URL stays: PRs are matched by it.
@@ -446,6 +481,20 @@ pub async fn add_closed_pr_links(
              WHERE p.pr_number = $2 AND NOT p.votes_carried
              ON CONFLICT DO NOTHING"
         ))
+        .bind::<Int4, _>(draft.id)
+        .bind::<Int4, _>(pr_number)
+        .execute(conn)
+        .await?;
+        // Whoever had collapsed the link keeps it collapsed.
+        diesel::sql_query(
+            "INSERT INTO item_skips (item_id, editor_id)
+             SELECT it.id, s.editor_id
+             FROM pr_links p
+             JOIN pr_link_skips s ON s.pr_link_id = p.id
+             JOIN items it ON it.issue_id = $1 AND it.url_key = p.url_key
+             WHERE p.pr_number = $2 AND NOT p.votes_carried
+             ON CONFLICT DO NOTHING",
+        )
         .bind::<Int4, _>(draft.id)
         .bind::<Int4, _>(pr_number)
         .execute(conn)

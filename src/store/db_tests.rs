@@ -98,6 +98,15 @@ async fn votes_closes_and_edits_against_postgres() {
     assert_eq!(row.accepted_by.as_deref(), Some("zz-editor"));
     assert_eq!(row.denied_by, None, "a reader's vote must not count");
 
+    // Voting collapsed it for the voter only; expand and collapse are idempotent.
+    let collapsed = |rows: Vec<OpenPrLink>| rows.iter().find(|r| r.id == link).unwrap().collapsed;
+    assert!(collapsed(open_pr_links(conn, ed).await.unwrap()));
+    assert!(!collapsed(open_pr_links(conn, reader).await.unwrap()));
+    for on in [false, false, true, true] {
+        set_pr_collapsed(conn, 999_999, ed, on).await.unwrap();
+        assert_eq!(collapsed(open_pr_links(conn, ed).await.unwrap()), on);
+    }
+
     // Accepted close: the link joins the draft with the editor's vote, not the reader's.
     assert_eq!(
         add_closed_pr_links(conn, 999_999, ed).await.unwrap(),
@@ -111,22 +120,40 @@ async fn votes_closes_and_edits_against_postgres() {
     assert_eq!(item.accepted_by.as_deref(), Some("zz-editor"));
     assert_eq!(item.denied_by, None);
     assert_eq!(item.mine, Some(Verdict::Accepted));
+    assert!(item.collapsed, "the PR link's collapse carries over");
     // Twice is a no-op.
     assert_eq!(
         add_closed_pr_links(conn, 999_999, ed).await.unwrap(),
         Some(0)
     );
 
+    // Collapsing a draft item changes nothing but the editor's own view; expanding keeps the vote.
+    set_item_collapsed(conn, item.id, ed, true).await.unwrap();
+    let mine = &draft_items(conn, draft, ed).await.unwrap()[0];
+    assert!(mine.collapsed);
+    assert_eq!(mine.accepted_by.as_deref(), Some("zz-editor"));
+    assert!(!draft_items(conn, draft, reader).await.unwrap()[0].collapsed);
+    set_item_collapsed(conn, item.id, ed, false).await.unwrap();
+    let mine = &draft_items(conn, draft, ed).await.unwrap()[0];
+    assert!(!mine.collapsed);
+    assert_eq!(mine.mine, Some(Verdict::Accepted));
+
     // Voting the same way again clears the vote.
     toggle_vote(conn, VoteOn::Item(item.id), ed, Verdict::Accepted)
         .await
         .unwrap();
-    assert_eq!(draft_items(conn, draft, ed).await.unwrap()[0].mine, None);
+    let mine = &draft_items(conn, draft, ed).await.unwrap()[0];
+    assert_eq!(mine.mine, None);
+    assert!(!mine.collapsed, "clearing a vote doesn't collapse");
 
     // A new URL drops the votes cast on the old one; the same URL keeps them.
     toggle_vote(conn, VoteOn::Item(item.id), ed, Verdict::Accepted)
         .await
         .unwrap();
+    assert!(
+        draft_items(conn, draft, ed).await.unwrap()[0].collapsed,
+        "a vote collapses"
+    );
     let edit = |url: &str, key: &str| ItemEdit {
         url: url.into(),
         url_key: key.into(),
@@ -585,4 +612,87 @@ async fn pr_link_edits_survive_the_sync() {
     let now = open_pr_link(conn, id).await.unwrap().unwrap();
     assert_eq!(now.title, "A post, without the blog's name");
     assert_eq!(now.category, "Rust Walkthroughs");
+}
+
+#[tokio::test]
+async fn merged_pr_votes_and_collapses_carry_to_the_draft() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+    let ed = editor(conn, "zz-carry", Role::Editor).await;
+    let mut ids = vec![];
+    for (file, n, day, published) in [
+        ("9999-12-30-zz-old.md", 99_997, 30, true),
+        ("9999-12-31-zz-new.md", 99_998, 31, false),
+    ] {
+        let date = chrono::NaiveDate::from_ymd_opt(9999, 12, day).unwrap();
+        ids.push(
+            upsert_issue(conn, file, Some(n), date, published)
+                .await
+                .unwrap(),
+        );
+    }
+    let key = "zz-carry.example/post";
+    let mut items = vec![];
+    for issue_id in &ids {
+        items.push(
+            insert_item(
+                conn,
+                &NewItem {
+                    issue_id: *issue_id,
+                    url: format!("https://{key}"),
+                    url_key: key.into(),
+                    domain: "zz-carry.example".into(),
+                    title: "A post".into(),
+                    category: "Research".into(),
+                    tags: String::new(),
+                    author_github: None,
+                    submitted_by: None,
+                    source_key: Some(key.into()),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let [published_item, draft_item] = items[..] else {
+        unreachable!()
+    };
+
+    upsert_pr_links(conn, &[pr_link(999_990, key, "c0ffee", 1)])
+        .await
+        .unwrap();
+    let link: i32 = pr_links::table
+        .filter(pr_links::pr_number.eq(999_990))
+        .select(pr_links::id)
+        .first(conn)
+        .await
+        .unwrap();
+    toggle_vote(conn, VoteOn::PrLink(link), ed, Verdict::Accepted)
+        .await
+        .unwrap();
+    set_pr_state(conn, 999_990, PrState::Merged).await.unwrap();
+    assert_eq!(carry_pr_votes(conn).await.unwrap(), 1);
+
+    let skipped = |item: i32| {
+        use crate::schema::item_skips as s;
+        s::table
+            .filter(s::item_id.eq(item).and(s::editor_id.eq(ed)))
+            .count()
+    };
+    assert_eq!(
+        skipped(draft_item).get_result::<i64>(conn).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        skipped(published_item)
+            .get_result::<i64>(conn)
+            .await
+            .unwrap(),
+        0,
+        "published issues are left alone"
+    );
+    // Once per link: a second run changes nothing.
+    assert_eq!(carry_pr_votes(conn).await.unwrap(), 0);
 }

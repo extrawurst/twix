@@ -89,3 +89,33 @@ document.addEventListener("submit", (e) => {
   const msg = e.target.dataset?.confirm;
   if (msg && !confirm(msg)) e.preventDefault();
 });
+
+// Collapse/Expand flips the card at once and saves in the background.
+document.querySelectorAll("form.collapse").forEach((form) => {
+  let saving = Promise.resolve(); // one request at a time, so the last click wins
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const collapsed = form.closest(".list").classList.toggle("collapsed");
+    const btn = form.querySelector("button");
+    btn.classList.toggle("on", collapsed);
+    btn.textContent = collapsed ? "Expand" : "Collapse";
+    // Without `back` the server answers 204; anything else (e.g. a sign-in redirect) reloads.
+    const body = new URLSearchParams({ collapse: collapsed });
+    saving = saving
+      .then(() => fetch(form.action, { method: "POST", body, redirect: "manual" }))
+      .then((r) => { if (r.status !== 204) throw new Error(r.status); })
+      .catch(() => location.reload());
+  });
+});
+
+// Votes post in the background and reload, which keeps the scroll position.
+document.querySelectorAll("form.rate").forEach((form) => {
+  form.addEventListener("submit", (e) => {
+    if (!e.submitter) return; // very old browsers: let the plain form post
+    e.preventDefault();
+    const body = new URLSearchParams({ [e.submitter.name]: e.submitter.value });
+    // Votes toggle: a second click before the reload would clear the first.
+    form.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    fetch(form.action, { method: "POST", body, redirect: "manual" }).finally(() => location.reload());
+  });
+});

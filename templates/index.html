@@ -33,16 +33,21 @@
 <details class="group cards open-prs" id="open-prs" open>
   <summary><h2 title="Open on GitHub, not in the draft until merged. Votes move onto the link once it is.">Pull requests <span class="count">{{ open_prs.len() }}</span></h2></summary>
   {% for pr in open_prs %}
-  <div class="list">
+  {# Readers have no Expand button, so rows left from an earlier editor role must not apply. #}
+  {% let pr_collapsed = me.can_edit() && pr.collapsed() %}
+  <div class="list{% if pr_collapsed %} collapsed{% endif %}" id="pr-{{ pr.number }}">
     <div class="card-head">
       <a class="src" href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr.number }}" target="_blank" rel="noopener noreferrer" title="{{ pr.title }}"><b>PR #{{ pr.number }}</b></a>
       {% call m::submitter(pr.author, pr.record) %}{% endcall %}
       {% if let Some(i) = pr.stale_for %}<span class="pr-open-warn" title="This PR adds to an issue that's already out: close it or ask for a rebase onto the current draft.">for {{ i }}, already published</span>{% endif %}
       <time class="when tip" tabindex="0" data-tip="{{ pr.opened.exact }}">{{ pr.opened.ago }}</time>
       <span class="acts">{% if me.can_edit() && can_close %}<a href="/community/prs/{{ pr.number }}/close" title="Close this PR with a standard response, after you confirm">Close…</a>{% endif %}</span>
+      {% if me.can_edit() %}{% call m::collapse("prs", pr.number, pr_collapsed, back) %}{% endcall %}{% endif %}
     </div>
     {% for link in pr.links %}
-    <article class="entry{% if link.row.denied_by.is_some() %} excluded{% endif %}" id="pr-link-{{ link.row.id }}">
+    {# Anchors go on the form the page opens with, so redirects land on something visible. #}
+    {% if me.can_edit() %}<article class="entry line"{% if pr_collapsed %} id="pr-link-{{ link.row.id }}"{% endif %}>{% call m::collapsed_line(link) %}{% endcall %}</article>{% endif %}
+    <article class="entry{% if link.row.denied_by.is_some() %} excluded{% endif %}"{% if !pr_collapsed %} id="pr-link-{{ link.row.id }}"{% endif %}>
       <div class="entry-body">
         {% call m::entry_title(link) %}{% endcall %}
         <div class="meta">
@@ -74,7 +79,8 @@
 <details class="group cards" id="editorial" open>
   <summary><h2 title="In the draft: added in twix or merged into the repo's draft.">Editorial <span class="count">{{ items.len() }}</span></h2></summary>
   {% for item in items %}
-  <div class="list">
+  {% let item_collapsed = me.can_edit() && item.row.collapsed %}
+  <div class="list{% if item_collapsed %} collapsed{% endif %}">
     <div class="card-head">
       {% if let Some(by) = item.row.submitted_by %}<b class="src">By</b><span class="pill"><b><a href="/community/contributors/{{ by }}">@{{ by }}</a></b></span>
       {% else if let Some(v) = item.via %}{% if let Some(pr) = v.pr_number %}<a class="src" href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr }}" target="_blank" rel="noopener noreferrer"><b>PR #{{ pr }}</b></a>{% else %}<b class="src">From the repo</b>{% endif %}{% for (s, r) in item.submitters %}{% call m::submitter(s, r) %}{% endcall %}{% endfor %}
@@ -82,8 +88,10 @@
       {% endif %}
       {% if let Some(w) = item.when %}<time class="when tip" tabindex="0" data-tip="{{ w.exact }}">{{ w.ago }}</time>{% endif %}
       <span class="acts"><a href="/community/items/{{ item.row.id }}">Details</a>{% if me.can_edit() %} · <a href="/community/items/{{ item.row.id }}/edit">Edit</a>{% endif %}</span>
+      {% if me.can_edit() %}{% call m::collapse("items", item.row.id, item_collapsed, back) %}{% endcall %}{% endif %}
     </div>
-    <article class="entry{% if item.row.denied_by.is_some() %} excluded{% endif %}" id="item-{{ item.row.id }}">
+    {% if me.can_edit() %}<article class="entry line"{% if item_collapsed %} id="item-{{ item.row.id }}"{% endif %}>{% call m::collapsed_line(item) %}{% endcall %}</article>{% endif %}
+    <article class="entry{% if item.row.denied_by.is_some() %} excluded{% endif %}"{% if !item_collapsed %} id="item-{{ item.row.id }}"{% endif %}>
       <div class="entry-body">
         {% call m::entry_title(item) %}{% endcall %}
         <div class="meta">
