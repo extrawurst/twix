@@ -213,6 +213,13 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--brand); out
 .tabs a:hover { background: var(--surface-2); text-decoration: none; }
 .tabs a.active { background: var(--head); font-weight: 700; box-shadow: inset 0 -2px 0 var(--brand); }
 .tabs .count { font-family: var(--mono); font-size: .75rem; color: var(--muted); margin-left: .3rem; }
+/* Filter tabs stay one row: tighter on phones, and "…" as the last resort. The year list wraps. */
+.tabs:not(.years) { flex-wrap: nowrap; max-width: 100%; }
+.tabs:not(.years) a { white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 480px) {
+  .tabs a { padding: .3rem .5rem; font-size: .75rem; }
+  .tabs .count { margin-left: .2rem; font-size: .7rem; }
+}
 .archive-tabs { margin-bottom: .75rem; }
 
 .tags { font-weight: 400; color: var(--muted); margin-right: .35rem; }
@@ -287,6 +294,13 @@ details.fold:not([open]) > summary h2 { margin-bottom: 0; }
 .meta > .pill::before, .meta > .pill + *::before, .meta > .acts::before { content: none; }
 .meta .acts { margin-left: auto; }
 .card-head .pill { display: inline-flex; gap: .35em; padding: 0 .4rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); font-size: .75rem; }
+/* One line always: when space runs out, the date gets "…" (then the stale-PR warning).
+   The ellipsis sits on an inner span so the date's tip isn't clipped. */
+.card-head { flex-wrap: nowrap; white-space: nowrap; }
+.card-head > * { flex: none; }
+.card-head .when, .card-head .pr-open-warn { flex: 0 1 auto; min-width: 0; }
+.card-head .when { display: flex; }
+.card-head .when > span, .card-head .pr-open-warn { overflow: hidden; text-overflow: ellipsis; }
 
 .rate { display: flex; gap: .3rem; margin: 0; flex: none; }
 /* Both forms are rendered; .collapsed on the card picks one, so Collapse/Expand needs no reload. */
@@ -300,13 +314,15 @@ details.fold:not([open]) > summary h2 { margin-bottom: 0; }
 }
 .entry.line .yes { color: var(--ok); font-weight: 700; }
 .entry.line .no { color: var(--no); font-weight: 700; }
-.card-head .collapse { margin: 0 0 0 .6rem; }
+/* Disclosure arrow first in the card bar, like the section headings'. */
+.card-head .collapse { margin: 0 -.2rem 0 -.35rem; }
 .collapse-btn {
-  font: inherit; font-size: .72rem; line-height: 1.5; padding: 0 .45rem; cursor: pointer;
-  border: 1px solid var(--line); border-radius: 3px; background: var(--surface); color: var(--muted);
+  font: inherit; font-size: .8rem; line-height: 1; padding: .2rem .3rem; cursor: pointer;
+  border: 0; border-radius: 3px; background: none; color: var(--muted);
 }
-.collapse-btn:hover { border-color: var(--fg); color: var(--fg); }
-.collapse-btn.on { background: var(--head); color: var(--fg); }
+.collapse-btn::before { content: "▾"; }
+.list.collapsed .collapse-btn::before { content: "▸"; }
+.collapse-btn:hover { color: var(--fg); background: var(--surface); }
 .vote {
   width: 1.75rem; height: 1.75rem;
   display: grid; place-items: center;
