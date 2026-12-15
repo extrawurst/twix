@@ -190,6 +190,8 @@ fn app(state: AppState) -> Router {
         .route("/community/items/{id}", get(sources::item))
         .route("/community/items/{id}/rate", post(items::rate))
         .route("/community/pr-links/{id}/rate", post(items::rate_pr_link))
+        .route("/community/items/{id}/collapse", post(items::collapse))
+        .route("/community/prs/{number}/collapse", post(items::collapse_pr))
         .route(
             "/community/pr-links/{id}/edit",
             get(items::pr_link_edit_form).post(items::pr_link_edit_save),
@@ -308,6 +310,8 @@ mod tests {
         ("GET", "/community/items/1"),
         ("POST", "/community/items/1/rate"),
         ("POST", "/community/pr-links/1/rate"),
+        ("POST", "/community/items/1/collapse"),
+        ("POST", "/community/prs/1/collapse"),
         ("GET", "/community/pr-links/1/edit"),
         ("POST", "/community/pr-links/1/edit"),
         ("GET", "/community/prs/1/close"),

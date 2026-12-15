@@ -114,6 +114,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
       <li>A link makes it into the export <b>unless someone denied it</b>: one ✗ is enough. Links nobody voted on are exported too, including links from contributor PRs that are still open (closing those can come later). Opening the section PR gives them your ✓. A link already in a published issue isn't exported again.</li>
       <li>Only votes of current editors and admins count. Votes of deactivated users and of readers stay stored but don't count, and aren't carried over.</li>
       <li>You can vote on PR links before they're merged, and the votes carry over.</li>
+      <li><b>Collapse</b> in a card's bar folds the card down to its bar, titles and the ✓/✗ marks, only for you. Nobody else sees it and it counts for nothing. <b>Expand</b> opens it again and keeps your vote, so you can change it. On a PR card it covers all the PR's links. Voting collapses the entry for you too; a PR card folds once all its links are collapsed. When a PR is merged or closed as accepted, your collapse moves to the draft entry along with your vote.</li>
       <li>Changing a draft link's URL to a different link clears its votes.</li>
     </ul>
     <details class="sublayer">
@@ -478,7 +479,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     <figure>
     <div class="diagram">
 <svg class="dg" viewBox="0 0 950 640" role="img" aria-labelledby="model-title">
-  <title id="model-title">Tables and how they relate: items belong to issues; ratings link items and users; pr_link_ratings link pr_links and users; pr_links and pr_submissions match items by url_key; pr_closures record which editor closed which PR; section_prs record each issue's section PR.</title>
+  <title id="model-title">Tables and how they relate: items belong to issues; ratings link items and users; pr_link_ratings link pr_links and users; item_skips and pr_link_skips hold the same keys without a verdict and record what each editor collapsed; pr_links and pr_submissions match items by url_key; pr_closures record which editor closed which PR; section_prs record each issue's section PR.</title>
   <defs>
     <marker id="model-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker>
   </defs>
@@ -507,6 +508,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
   <text class="c" x="542" y="85">item_id → items</text>
   <text class="c" x="542" y="104">editor_id → users</text>
   <text class="c" x="542" y="123">verdict ✓/✗</text>
+  <text class="s" x="542" y="152">item_skips: who collapsed it</text>
 
   <rect class="tbl" x="750" y="180" width="200" height="131" rx="4"/>
   <text class="t" x="762" y="198">users</text>
@@ -540,6 +542,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
   <text class="c" x="542" y="365">pr_link_id → pr_links</text>
   <text class="c" x="542" y="384">editor_id → users</text>
   <text class="c" x="542" y="403">verdict ✓/✗</text>
+  <text class="s" x="542" y="432">pr_link_skips: who collapsed it</text>
 
   <rect class="tbl" x="750" y="400" width="200" height="74" rx="4"/>
   <text class="t" x="762" y="418">app_state</text>
