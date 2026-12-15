@@ -96,9 +96,7 @@ document.querySelectorAll("form.collapse").forEach((form) => {
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     const collapsed = form.closest(".list").classList.toggle("collapsed");
-    const btn = form.querySelector("button");
-    btn.classList.toggle("on", collapsed);
-    btn.textContent = collapsed ? "Expand" : "Collapse";
+    form.querySelector("button").setAttribute("aria-expanded", !collapsed);
     // Without `back` the server answers 204; anything else (e.g. a sign-in redirect) reloads.
     const body = new URLSearchParams({ collapse: collapsed });
     saving = saving

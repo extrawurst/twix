@@ -118,7 +118,8 @@
 <form method="post" action="/community/{{ kind }}/{{ id }}/collapse" class="collapse">
   <input type="hidden" name="collapse" value="{{ !collapsed }}">
   <input type="hidden" name="back" value="{{ back }}">
-  <button class="collapse-btn{% if collapsed %} on{% endif %}" title="Only changes your own view; votes stay">{% if collapsed %}Expand{% else %}Collapse{% endif %}</button>
+  {# The ▾/▸ comes from CSS on the card, so the script only flips the card's class. #}
+  <button class="collapse-btn" aria-label="Show in full" aria-expanded="{{ !collapsed }}" title="Collapse or expand, only in your own view; votes stay"></button>
 </form>
 {% endmacro %}
 
