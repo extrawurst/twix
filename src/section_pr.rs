@@ -2,7 +2,9 @@
 //! editor. `open` only talks to GitHub, never the DB, so tests run it against a mock.
 //!
 //! The branch is rebuilt from the default branch every time: one commit per contributor link,
-//! with its original author, then one commit by the editor with the final section.
+//! with its original author, then one commit by the editor with the final section. Until the
+//! GitHub App may write to the TWIR repo, the branch goes to the editor's fork instead and the
+//! editor opens the PR on GitHub.
 
 use std::collections::HashSet;
 
@@ -78,7 +80,11 @@ pub struct Snapshot {
     pub links: Vec<Link>,
     /// Keys of every draft item and open PR link, denied ones included.
     pub known: HashSet<String>,
-    /// The branch head last pushed from here, if any.
+    /// Where the branch is pushed.
+    pub target: Target,
+    /// The recorded section PR for this issue, while it's open.
+    pub open_section_pr: Option<i32>,
+    /// The branch head last pushed there from here, if any.
     pub pushed_head: Option<String>,
 }
 
@@ -103,6 +109,22 @@ impl Snapshot {
         format!("draft/{}", self.file)
     }
 
+    /// GitHub's page for opening the PR from the fork's branch, title and body filled in.
+    fn compare_url(&self, base: &str) -> String {
+        let page = format!(
+            "https://github.com/{}/compare/{base}...{}:{}",
+            github::repo(),
+            self.target.owner(),
+            self.branch()
+        );
+        let params = [
+            ("expand", "1".to_string()),
+            ("title", self.title()),
+            ("body", self.body()),
+        ];
+        url::Url::parse_with_params(&page, &params).map_or(page, String::from)
+    }
+
     /// `md` with its community links set to this snapshot's, headings and comments kept.
     fn apply(&self, md: &str) -> Option<String> {
         let entries: Vec<_> = self.links.iter().map(Link::entry).collect();
@@ -115,13 +137,52 @@ impl Snapshot {
     }
 }
 
+pub const BRANCH_PREFIX: &str = "community-updates-";
+
 fn branch_name(number: i32) -> String {
-    format!("community-updates-{number}")
+    format!("{BRANCH_PREFIX}{number}")
 }
 
-/// app_state key for the commit the section branch was last pushed to from here.
-fn head_key(branch: &str) -> String {
-    format!("section_pr_head:{branch}")
+/// app_state key for the commit the section branch in `repo` was last pushed to from here.
+pub fn head_key(repo: &str, branch: &str) -> String {
+    if repo.eq_ignore_ascii_case(github::repo()) {
+        format!("section_pr_head:{branch}")
+    } else {
+        // GitHub may spell the fork's owner differently from the login we stored.
+        format!("section_pr_head:{}:{branch}", repo.to_ascii_lowercase())
+    }
+}
+
+/// Where the section branch goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The TWIR repo, once the GitHub App may write there; twix opens the PR.
+    Upstream,
+    /// The editor's fork, "owner/name", named like the TWIR repo. twix only pushes the branch;
+    /// the editor opens the PR on GitHub, since the app can't write to the TWIR repo.
+    Fork(String),
+}
+
+impl Target {
+    /// The TWIR repo when the app allows it, else this editor's fork.
+    pub fn pick(app: Option<&Diagnosis>, login: &str) -> Self {
+        if app.is_some_and(|d| d.allows(&OPEN_SECTION_PR)) {
+            Self::Upstream
+        } else {
+            Self::Fork(github_app::fork_of(login))
+        }
+    }
+
+    pub fn repo(&self) -> &str {
+        match self {
+            Self::Upstream => github::repo(),
+            Self::Fork(r) => r,
+        }
+    }
+
+    fn owner(&self) -> &str {
+        self.repo().split_once('/').map_or("", |(o, _)| o)
+    }
 }
 
 /// Err says why there's nothing to open a PR for.
@@ -129,6 +190,7 @@ pub async fn load(
     state: &AppState,
     conn: &mut store::Conn,
     editor_id: i32,
+    target: Target,
 ) -> anyhow::Result<Result<Snapshot, String>> {
     let Some(draft) = store::current_draft(conn).await? else {
         return Ok(Err("There's no draft issue yet.".into()));
@@ -159,19 +221,24 @@ pub async fn load(
             .cloned();
     }
     let branch = branch_name(number);
-    let pushed_head = match store::app_state_get(conn, &head_key(&branch)).await? {
-        Some(head) => Some(head),
-        None => store::section_pr(conn, draft.id)
-            .await?
-            .filter(|s| s.branch == branch)
-            .map(|s| s.head_sha),
+    let recorded = store::section_pr(conn, draft.id).await?;
+    // Saved right after a push; the recorded TWIR repo PR covers a save that failed.
+    let pushed_head = match store::app_state_get(conn, &head_key(target.repo(), &branch)).await? {
+        Some(h) => Some(h),
+        None if target == Target::Upstream => recorded.as_ref().map(|s| s.head_sha.clone()),
+        None => None,
     };
+    let open_section_pr = recorded
+        .filter(|s| s.state == store::PrState::Open)
+        .map(|s| s.pr_number);
     Ok(Ok(Snapshot {
         issue_id: draft.id,
         number,
         file: draft.source_file,
         links,
         known,
+        target,
+        open_section_pr,
         pushed_head,
     }))
 }
@@ -349,7 +416,13 @@ impl Prepared {
     /// Changes whenever what would be written does, so a run can refuse to write anything
     /// other than what the editor previewed.
     pub fn fingerprint(&self, snap: &Snapshot) -> u64 {
-        let mut text = format!("{}\0{}\0{}", snap.issue_id, self.base, self.final_content);
+        let mut text = format!(
+            "{}\0{}\0{}\0{}",
+            snap.issue_id,
+            snap.target.repo(),
+            self.base,
+            self.final_content
+        );
         for c in &self.commits {
             if let Some(a) = &c.author {
                 text.push_str(&format!("\0{}\0{}\0{}", a.name, a.email, a.date));
@@ -492,8 +565,9 @@ pub async fn prepare(
     }
 
     let branch_name = snap.branch();
+    let target = format!("{api}/repos/{}", snap.target.repo());
     let existing =
-        github::get_optional::<Value>(http, &format!("{repo}/git/ref/heads/{branch_name}"), auth)
+        github::get_optional::<Value>(http, &format!("{target}/git/ref/heads/{branch_name}"), auth)
             .await
             .map_err(lookup)?;
     let branch_exists = existing.is_some();
@@ -508,13 +582,34 @@ pub async fn prepare(
         http,
         &format!(
             "{repo}/pulls?head={}:{branch_name}&state=open",
-            github::owner()
+            snap.target.owner()
         ),
         auth,
     )
     .await
     .and_then(github::found)
     .map_err(lookup)?;
+    // Anyone can open a PR from a fork's branch; only the fork owner's counts. A branch in the
+    // TWIR repo needs push access to create, so any PR from it is ours.
+    let (mine, others): (Vec<_>, Vec<_>) = open.into_iter().partition(|p| match &snap.target {
+        Target::Upstream => true,
+        Target::Fork(_) => p
+            .user
+            .as_ref()
+            .is_some_and(|u| u.login.eq_ignore_ascii_case(snap.target.owner())),
+    });
+    let open_pr = mine.into_iter().next();
+    if open_pr.is_none()
+        && let Some(p) = others.first()
+    {
+        return Err(Refused::ForeignPr(p.number));
+    }
+    // One section PR at a time, e.g. not a new one upstream while a fork's is still open.
+    if let Some(n) = snap.open_section_pr
+        && open_pr.as_ref().map(|p| p.number) != Some(n)
+    {
+        return Err(Refused::OtherPrOpen(n));
+    }
     Ok(Prepared {
         default_branch: default_branch.to_string(),
         base_sha: head,
@@ -523,13 +618,15 @@ pub async fn prepare(
         final_content,
         commits,
         branch_exists,
-        open_pr: open.into_iter().next(),
+        open_pr,
     })
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Opened {
-    pub number: i32,
+    /// None when the branch went to a fork with no PR yet: `url` is then GitHub's page for
+    /// opening it.
+    pub number: Option<i32>,
     pub url: String,
     pub head_sha: String,
     pub new_pr: bool,
@@ -544,6 +641,15 @@ pub enum Refused {
     NoApp,
     /// The editor's own GitHub account can't push to the repo.
     NoAccess,
+    /// The editor's fork can't take the branch, and why.
+    NoFork {
+        fork: String,
+        missing: Vec<String>,
+    },
+    /// Someone other than the fork's owner opened a PR from its branch.
+    ForeignPr(i32),
+    /// Another section PR for this issue is still open.
+    OtherPrOpen(i32),
     Lookup(String),
     NoSection,
     /// Links in the file's section that twix has no item for.
@@ -566,7 +672,7 @@ pub enum Refused {
 
 /// Checks the app, the editor's push access and that nothing changed since the preview
 /// (`expected`). Then writes the commits, moves the section branch to them and opens the PR if
-/// none is open. The section branch is the only ref it ever writes.
+/// none is open (in the TWIR repo only). The section branch is the only ref it ever writes.
 pub async fn open(
     http: &reqwest::Client,
     api: &str,
@@ -575,21 +681,47 @@ pub async fn open(
     snap: &Snapshot,
     expected: u64,
 ) -> Result<Opened, Refused> {
-    if !app.is_some_and(|d| d.allows(&OPEN_SECTION_PR)) {
-        return Err(Refused::NoApp);
-    }
-    let auth = Auth::User(token);
-    let info = github::repo_info(http, api, auth)
-        .await
-        .map_err(Refused::Lookup)?;
-    if !info.push {
-        return Err(Refused::NoAccess);
-    }
+    let (info, reads) = match &snap.target {
+        Target::Upstream => {
+            if !app.is_some_and(|d| d.allows(&OPEN_SECTION_PR)) {
+                return Err(Refused::NoApp);
+            }
+            let auth = Auth::User(token);
+            let info = github::repo_info(http, api, auth)
+                .await
+                .map_err(Refused::Lookup)?;
+            if !info.push {
+                return Err(Refused::NoAccess);
+            }
+            (info, auth)
+        }
+        Target::Fork(fork) => {
+            let (mine, missing) = github_app::fork_missing(http, api, token, fork)
+                .await
+                .map_err(|e| Refused::Lookup(e.to_string()))?;
+            let Some(mine) = mine.filter(|_| missing.is_empty()) else {
+                return Err(Refused::NoFork {
+                    fork: fork.clone(),
+                    missing,
+                });
+            };
+            if snap.branch() == mine.default_branch {
+                return Err(Refused::Unsafe(
+                    "the section branch is the fork's default branch",
+                ));
+            }
+            // The editor's token reaches only the fork; the TWIR repo is public.
+            let info = github::repo_info(http, api, Auth::Public)
+                .await
+                .map_err(Refused::Lookup)?;
+            (info, Auth::Public)
+        }
+    };
     let branch = snap.branch();
     if branch == info.default_branch {
         return Err(Refused::Unsafe("the section branch is the default branch"));
     }
-    let p = prepare(http, api, auth, snap, &info.default_branch).await?;
+    let p = prepare(http, api, reads, snap, &info.default_branch).await?;
     if p.fingerprint(snap) != expected {
         return Err(Refused::Changed);
     }
@@ -604,7 +736,7 @@ pub async fn open(
         ));
     }
 
-    let repo = format!("{api}/repos/{}", github::repo());
+    let repo = format!("{api}/repos/{}", snap.target.repo());
     let failed = Refused::Failed;
     let (mut parent, mut tree) = (p.base_sha.clone(), p.base_tree.clone());
     for c in &p.commits {
@@ -635,9 +767,20 @@ pub async fn open(
         .await
         .map_err(failed)?;
 
-    let (pr, new_pr) = match p.open_pr {
-        Some(pr) => (pr, false),
-        None => {
+    let (pr, new_pr) = match (p.open_pr, &snap.target) {
+        (Some(pr), _) => (pr, false),
+        // Opening it needs the app on the TWIR repo: the editor does it on GitHub.
+        (None, Target::Fork(_)) => {
+            return Ok(Opened {
+                number: None,
+                url: snap.compare_url(&p.default_branch),
+                head_sha: parent,
+                new_pr: false,
+                new_branch: !p.branch_exists,
+                commits: p.commits.len(),
+            });
+        }
+        (None, Target::Upstream) => {
             let body = json!({
                 "title": snap.title(),
                 "head": branch,
@@ -660,7 +803,7 @@ pub async fn open(
         }
     };
     Ok(Opened {
-        number: pr.number,
+        number: Some(pr.number),
         url: pr.html_url,
         head_sha: parent,
         new_pr,
@@ -671,9 +814,9 @@ pub async fn open(
 
 // ---------- pages ----------
 
-const NO_APP: &str = "The twix GitHub App isn't installed on the repo with permission to write \
-                      contents and pull requests, so the section PR can't be opened from here. \
-                      The home page shows what's missing.";
+// A guard: the target is picked from the same app check, so this means it changed meanwhile.
+const NO_APP: &str = "The twix GitHub App can no longer write contents and pull requests on the \
+                      repo. Preview the section PR again; the home page shows what's missing.";
 
 const NOTHING: &str = "Nothing was written to GitHub.";
 
@@ -685,6 +828,22 @@ impl Refused {
             Self::NoAccess => format!(
                 "Your GitHub account can't push to {} (that takes write access).",
                 github::repo()
+            ),
+            Self::NoFork { fork, missing } => format!(
+                "Until the twix GitHub App is installed on {0}, the section PR goes through your \
+                 fork {fork}, which isn't ready: {1}. Fork {0} under your account (keep the \
+                 name) and install the app on just that fork with contents: write, then press \
+                 Check now on the home page.",
+                github::repo(),
+                missing.join(", ")
+            ),
+            Self::ForeignPr(n) => format!(
+                "PR #{n} from your fork's branch was opened by someone else. Close it on GitHub, \
+                 then try again."
+            ),
+            Self::OtherPrOpen(n) => format!(
+                "Section PR #{n} is still open. Close it on GitHub first, or update it from \
+                 where it was opened."
             ),
             Self::Lookup(e) => format!("Couldn't read from GitHub ({e})."),
             Self::NoSection => format!(
@@ -820,6 +979,8 @@ struct CommitView {
 }
 
 struct Preview {
+    /// The editor's fork the branch goes to, when not the TWIR repo.
+    fork: Option<String>,
     fingerprint: String,
     branch: String,
     branch_exists: bool,
@@ -847,6 +1008,14 @@ struct PreviewPage {
     preview: Option<Preview>,
 }
 
+/// What the last saved look at the editor's fork found missing, before anything is fetched.
+fn stored_fork_missing(stored: Option<github_app::ForkCheck>, fork: &str) -> Vec<String> {
+    match stored {
+        Some(f) if f.fork.eq_ignore_ascii_case(fork) => f.missing,
+        _ => vec!["not checked yet".into()],
+    }
+}
+
 pub async fn preview(
     State(state): State<AppState>,
     CanEdit(me): CanEdit,
@@ -859,7 +1028,9 @@ pub async fn preview(
         blocked: None,
         preview: None,
     };
-    let snap = match load(&state, &mut conn, p.me.id).await? {
+    let app = github_app::load(&mut conn).await?;
+    let target = Target::pick(app.as_ref(), &p.me.github_login);
+    let snap = match load(&state, &mut conn, p.me.id, target).await? {
         Ok(s) => s,
         Err(why) => {
             p.blocked = Some(why);
@@ -868,12 +1039,19 @@ pub async fn preview(
     };
     p.number = Some(snap.number);
     p.recorded = store::section_pr(&mut conn, snap.issue_id).await?;
-    let app_ok = github_app::last_check_allows(&mut conn, &OPEN_SECTION_PR).await?;
-    drop(conn);
-    if !app_ok {
-        p.blocked = Some(NO_APP.into());
-        return Ok(page(p));
+    if let Target::Fork(fork) = &snap.target {
+        let stored = github_app::load_fork(&mut conn, &p.me.github_login).await?;
+        let missing = stored_fork_missing(stored, fork);
+        if !missing.is_empty() {
+            let r = Refused::NoFork {
+                fork: fork.clone(),
+                missing,
+            };
+            p.blocked = Some(r.reason(snap.number));
+            return Ok(page(p));
+        }
     }
+    drop(conn);
 
     // Read-only, so the server token will do; the editor's token comes after confirming.
     let prepared = match github::repo_info(&state.http, github::API, Auth::Public).await {
@@ -897,6 +1075,10 @@ pub async fn preview(
         }
     };
     p.preview = Some(Preview {
+        fork: match &snap.target {
+            Target::Fork(f) => Some(f.clone()),
+            Target::Upstream => None,
+        },
         fingerprint: format!("{:016x}", prepared.fingerprint(&snap)),
         branch: snap.branch(),
         branch_exists: prepared.branch_exists,
@@ -964,14 +1146,20 @@ pub struct StartForm {
     fingerprint: String,
 }
 
-fn done(me: &db::User, tone: &'static str, message: String, pr_url: Option<String>) -> Response {
+/// `link` is a URL and its label.
+fn done(
+    me: &db::User,
+    tone: &'static str,
+    message: String,
+    link: Option<(String, &str)>,
+) -> Response {
     page(Done {
         me: me.clone(),
         heading: "Section PR".into(),
         tone,
         message,
-        links: pr_url
-            .map(|url| (url, "The PR on GitHub".to_string()))
+        links: link
+            .map(|(url, label)| (url, label.to_string()))
             .into_iter()
             .collect(),
         back: "/community",
@@ -995,10 +1183,6 @@ pub async fn start(
         return Ok((StatusCode::BAD_REQUEST, "Reload the page and try again.").into_response());
     };
     let mut conn = state.pool.get().await?;
-    if !github_app::last_check_allows(&mut conn, &OPEN_SECTION_PR).await? {
-        let msg = format!("{NO_APP} {NOTHING}");
-        return Ok((StatusCode::CONFLICT, done(&me, "warn", msg, None)).into_response());
-    }
     let Some(draft) = store::current_draft(&mut conn).await? else {
         let msg = format!("There's no draft issue anymore. {NOTHING}");
         return Ok((StatusCode::CONFLICT, done(&me, "warn", msg, None)).into_response());
@@ -1026,7 +1210,9 @@ pub async fn finish(
         return Ok(done(editor, "warn", msg.into(), None));
     };
     let mut conn = state.pool.get().await?;
-    let snap = match load(state, &mut conn, editor.id).await? {
+    let app = github_app::load(&mut conn).await?;
+    let target = Target::pick(app.as_ref(), &editor.github_login);
+    let snap = match load(state, &mut conn, editor.id, target).await? {
         Ok(s) if s.issue_id == pending.issue_id => s,
         Ok(_) => {
             let msg = format!("The draft issue changed since your preview. {NOTHING}");
@@ -1036,7 +1222,6 @@ pub async fn finish(
             return Ok(done(editor, "warn", format!("{why} {NOTHING}"), None));
         }
     };
-    let app = github_app::load(&mut conn).await?;
     drop(conn);
 
     let http = github::write_client()?;
@@ -1060,14 +1245,19 @@ pub async fn finish(
         }
     });
     let (result, recorded) = task.await?;
-    let (tone, message, url) = match result {
+    let (tone, message, link) = match result {
         Ok(o) => {
-            let (tone, message) = opened_message(&o, recorded);
-            (tone, message, Some(o.url))
+            let (tone, message) = opened_message(&o, &snap.target, recorded);
+            let label = if o.number.is_some() {
+                "The PR on GitHub"
+            } else {
+                "Open the PR on GitHub"
+            };
+            (tone, message, Some((o.url, label)))
         }
         Err(r) => ("error", r.outcome(snap.number), None),
     };
-    Ok(done(editor, tone, message, url))
+    Ok(done(editor, tone, message, link))
 }
 
 /// Saves the pushed head, then records the PR. Returns how many links it approved.
@@ -1087,11 +1277,30 @@ async fn record(
     if let Some(head) = pushed {
         let saved = async {
             let mut conn = state.pool.get().await?;
-            store::app_state_set(&mut conn, &head_key(&snap.branch()), head).await
+            let key = head_key(snap.target.repo(), &snap.branch());
+            store::app_state_set(&mut conn, &key, head).await
         }
         .await;
         if let Err(e) = saved {
             tracing::error!(error = ?e, %head, "section branch head not saved");
+        }
+    }
+    // Keep the home page and the preview in step with what this run found about the fork.
+    if let Target::Fork(fork) = &snap.target {
+        let missing = match result {
+            Ok(_) => Some(Vec::new()),
+            Err(Refused::NoFork { missing, .. }) => Some(missing.clone()),
+            Err(_) => None,
+        };
+        if let Some(missing) = missing {
+            let saved = async {
+                let mut conn = state.pool.get().await?;
+                github_app::save_fork(&mut conn, login, fork, missing).await
+            }
+            .await;
+            if let Err(e) = saved {
+                tracing::warn!(error = ?e, %fork, "fork check not saved");
+            }
         }
     }
     let o = match result {
@@ -1101,7 +1310,7 @@ async fn record(
             return None;
         }
     };
-    tracing::info!(by = %login, pr = o.number, commits = o.commits, "section PR written");
+    tracing::info!(by = %login, pr = ?o.number, repo = snap.target.repo(), commits = o.commits, "section PR written");
     let (mut items, mut pr_links) = (Vec::new(), Vec::new());
     for l in snap.unapproved() {
         match l.source {
@@ -1111,9 +1320,13 @@ async fn record(
     }
     let recorded = async {
         let mut conn = state.pool.get().await?;
+        let Some(pr_number) = o.number else {
+            // No PR yet: the open-PR sync records it once the editor opened it on GitHub.
+            return store::approve_links(&mut conn, editor_id, &items, &pr_links).await;
+        };
         let new = store::NewSectionPr {
             issue_id: snap.issue_id,
-            pr_number: o.number,
+            pr_number,
             branch: &snap.branch(),
             editor_id,
             head_sha: &o.head_sha,
@@ -1122,35 +1335,36 @@ async fn record(
     }
     .await;
     if let Err(e) = &recorded {
-        tracing::error!(error = ?e, pr = o.number, "section PR written but not recorded");
+        tracing::error!(error = ?e, pr = ?o.number, "section PR written but not recorded");
     }
     recorded.ok()
 }
 
 /// Tone and message after GitHub accepted the PR; `recorded` is what `record` returned.
-fn opened_message(o: &Opened, recorded: Option<usize>) -> (&'static str, String) {
-    let what = if o.new_pr {
-        format!("Opened PR #{}", o.number)
-    } else {
-        format!("Updated PR #{}", o.number)
+fn opened_message(o: &Opened, target: &Target, recorded: Option<usize>) -> (&'static str, String) {
+    let n = o.commits;
+    let commits = format!("{n} commit{}", if n == 1 { "" } else { "s" });
+    let what = match o.number {
+        Some(pr) if o.new_pr => format!("Opened PR #{pr} with {commits}."),
+        Some(pr) => format!("Updated PR #{pr} with {commits}."),
+        None => format!(
+            "Pushed {commits} to {}. Open the PR on GitHub now to finish: the link below has it \
+             filled in. Votes made before you open it won't be in it; preview again for those.",
+            target.repo()
+        ),
     };
-    let commits = format!(
-        "{what} with {} commit{}.",
-        o.commits,
-        if o.commits == 1 { "" } else { "s" }
-    );
     match recorded {
         Some(n) => (
             "ok",
             format!(
-                "{commits} You approved {n} link{} nobody had voted on.",
+                "{what} You approved {n} link{} nobody had voted on.",
                 if n == 1 { "" } else { "s" }
             ),
         ),
         None => (
             "warn",
             format!(
-                "{commits} Recording it here failed, so its links weren't approved and the \
+                "{what} Recording it here failed, so its links weren't approved and the \
                  draft page doesn't show it yet. Open the preview again to retry."
             ),
         ),
@@ -1177,6 +1391,7 @@ mod tests {
     const OID_ALICE: &str = "a11ce00000000000000000000000000000000000";
     const OID_GONE: &str = "dead000000000000000000000000000000000000";
     const BRANCH: &str = "community-updates-682";
+    const FORK: &str = "/repos/ed/this-week-in-rust";
 
     const BASE: &str = "\
 Title: This Week in Rust 682
@@ -1263,7 +1478,9 @@ Each submitted link should be of the form:
             file: FILE.into(),
             links,
             known,
+            target: Target::Upstream,
             pushed_head: Some("old".into()),
+            open_section_pr: None,
         }
     }
 
@@ -1276,6 +1493,22 @@ Each submitted link should be of the form:
         /// Answer POST /git/commits with a 500 from this call on (1-based).
         fail_commit: Option<usize>,
         pr_status: StatusCode,
+        /// How ready the editor's fork is.
+        fork: Fork,
+        /// The fork's default branch.
+        fork_default: &'static str,
+        /// Who opened `open_pr`.
+        pr_author: &'static str,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fork {
+        Ready,
+        Missing,
+        NoPush,
+        NoApp,
+        NotListed,
+        ReadOnly,
     }
 
     impl Default for Mock {
@@ -1288,6 +1521,9 @@ Each submitted link should be of the form:
                 open_pr: None,
                 fail_commit: None,
                 pr_status: StatusCode::CREATED,
+                fork: Fork::Ready,
+                fork_default: "main",
+                pr_author: "ed",
             }
         }
     }
@@ -1305,7 +1541,45 @@ Each submitted link should be of the form:
 
     /// GitHub as far as the section PR goes; `n` counts calls to the same method and path.
     fn respond(mock: &Mock, r: &Request, n: usize) -> Response {
-        let path = r.path.strip_prefix(REPO).unwrap_or(&r.path);
+        match (&r.method, r.path.as_str()) {
+            (&Method::GET, FORK) if mock.fork != Fork::Missing => {
+                return Json(json!({
+                    "default_branch": mock.fork_default,
+                    "permissions": { "push": mock.fork != Fork::NoPush },
+                    "parent": { "full_name": "rust-lang/this-week-in-rust" },
+                }))
+                .into_response();
+            }
+            (&Method::GET, "/user/installations") if mock.fork == Fork::NoApp => {
+                return Json(json!({ "installations": [] })).into_response();
+            }
+            (&Method::GET, "/user/installations") => {
+                let contents = if mock.fork == Fork::ReadOnly {
+                    "read"
+                } else {
+                    "write"
+                };
+                return Json(json!({ "installations": [{
+                    "id": 7, "account": { "login": "ed" }, "repository_selection": "selected",
+                    "permissions": { "contents": contents, "metadata": "read" },
+                }]}))
+                .into_response();
+            }
+            (&Method::GET, "/user/installations/7/repositories") => {
+                let repos = if mock.fork == Fork::NotListed {
+                    json!([])
+                } else {
+                    json!([{ "full_name": "ed/this-week-in-rust" }])
+                };
+                return Json(json!({ "repositories": repos })).into_response();
+            }
+            _ => {}
+        }
+        let path = r
+            .path
+            .strip_prefix(REPO)
+            .or_else(|| r.path.strip_prefix(FORK))
+            .unwrap_or(&r.path);
         match (&r.method, path) {
             (&Method::GET, "") => Json(json!({
                 "default_branch": mock.default_branch,
@@ -1354,8 +1628,11 @@ Each submitted link should be of the form:
                 }
             }
             (&Method::GET, "/pulls") => Json(
-                mock.open_pr
-                    .map_or_default(|n| vec![pr_json(n)]),
+                mock.open_pr.map_or_default(|n| {
+                    let mut pr = pr_json(n);
+                    pr["user"]["login"] = json!(mock.pr_author);
+                    vec![pr]
+                }),
             )
             .into_response(),
             (&Method::POST, "/git/trees") => {
@@ -1458,7 +1735,7 @@ Each submitted link should be of the form:
         assert_eq!(
             result,
             Ok(Opened {
-                number: 9160,
+                number: Some(9160),
                 url: "https://github.com/pr/9160".into(),
                 head_sha: "commit-3".into(),
                 new_pr: true,
@@ -1585,7 +1862,7 @@ Each submitted link should be of the form:
         let opened = result.unwrap();
         assert_eq!(
             (opened.number, opened.new_pr, opened.new_branch),
-            (9100, false, false)
+            (Some(9100), false, false)
         );
         let w = writes(&log);
         let last = w.last().unwrap();
@@ -1759,6 +2036,238 @@ Each submitted link should be of the form:
         );
     }
 
+    async fn run_fork(mock: Mock) -> (Result<Opened, Refused>, Vec<Request>) {
+        run_fork_with(mock, snapshot()).await
+    }
+
+    async fn run_fork_with(mock: Mock, snap: Snapshot) -> (Result<Opened, Refused>, Vec<Request>) {
+        let snap = Snapshot {
+            target: Target::Fork("ed/this-week-in-rust".into()),
+            ..snap
+        };
+        let (api, log) = serve(mock).await;
+        let expected = previewed(&api, &snap).await;
+        log.lock().unwrap().clear();
+        let http = reqwest::Client::new();
+        // No app on the TWIR repo: that's when the fork is used.
+        let result = open(&http, &api, TOKEN, None, &snap, expected).await;
+        let log = log.lock().unwrap().clone();
+        (result, log)
+    }
+
+    #[tokio::test]
+    async fn without_the_app_the_branch_goes_to_the_fork_and_the_editor_opens_the_pr() {
+        let (result, log) = run_fork(Mock::default()).await;
+        let opened = result.unwrap();
+        assert_eq!(opened.number, None);
+        assert_eq!(opened.head_sha, "commit-3");
+        assert!(
+            opened.url.starts_with(&format!(
+                "https://github.com/rust-lang/this-week-in-rust/compare/main...ed:{BRANCH}?expand=1&title=Community+updates+for+issue+682&body="
+            )),
+            "{}",
+            opened.url
+        );
+        // Every write goes to the fork, with the editor's token; no PR is created.
+        let w = writes(&log);
+        assert_eq!(w.len(), 7, "{w:?}");
+        for r in &w {
+            assert!(r.path.starts_with(FORK), "{r:?}");
+            assert_eq!(r.auth.as_deref(), Some("Bearer user-token"), "{r:?}");
+        }
+        assert_eq!(
+            w.last().unwrap().body,
+            Some(json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": "commit-3" }))
+        );
+        // The TWIR repo is only read, never with the editor's token.
+        for r in log.iter().filter(|r| r.path.starts_with(REPO)) {
+            assert_eq!(r.method, Method::GET, "{r:?}");
+            assert_ne!(r.auth.as_deref(), Some("Bearer user-token"), "{r:?}");
+        }
+        // The open-PR lookup asks for the fork's branch.
+        let pulls = log
+            .iter()
+            .find(|r| r.path == format!("{REPO}/pulls"))
+            .unwrap();
+        assert_eq!(
+            pulls.query.as_deref(),
+            Some(format!("head=ed:{BRANCH}&state=open").as_str())
+        );
+        let (tone, msg) = opened_message(
+            &opened,
+            &Target::Fork("ed/this-week-in-rust".into()),
+            Some(1),
+        );
+        assert_eq!(tone, "ok");
+        assert!(
+            msg.starts_with("Pushed 3 commits to ed/this-week-in-rust."),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_pr_already_open_is_updated_by_the_push() {
+        let mock = Mock {
+            branch_exists: true,
+            open_pr: Some(9200),
+            ..Default::default()
+        };
+        let (result, log) = run_fork(mock).await;
+        let opened = result.unwrap();
+        assert_eq!((opened.number, opened.new_pr), (Some(9200), false));
+        let w = writes(&log);
+        let last = w.last().unwrap();
+        assert_eq!(
+            (&last.method, last.path.as_str()),
+            (
+                &Method::PATCH,
+                format!("{FORK}/git/refs/heads/{BRANCH}").as_str()
+            )
+        );
+        assert!(w.iter().all(|r| r.path.starts_with(FORK)), "{w:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pr_someone_else_opened_from_the_fork_branch_is_refused() {
+        let (result, log) = run_fork(Mock {
+            open_pr: Some(9200),
+            pr_author: "mallory",
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(result, Err(Refused::ForeignPr(9200)));
+        assert!(writes(&log).is_empty(), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn no_second_section_pr_while_one_is_open() {
+        let snap = Snapshot {
+            open_section_pr: Some(9100),
+            ..snapshot()
+        };
+        let (result, log) = run_fork_with(Mock::default(), snap).await;
+        assert_eq!(result, Err(Refused::OtherPrOpen(9100)));
+        assert!(writes(&log).is_empty(), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_fork_branch_we_did_not_push_is_left_alone() {
+        let snap = Snapshot {
+            pushed_head: None,
+            ..snapshot()
+        };
+        let mock = Mock {
+            branch_exists: true,
+            ..Default::default()
+        };
+        let (result, log) = run_fork_with(mock, snap).await;
+        assert_eq!(result, Err(Refused::BranchTaken(BRANCH.into())));
+        assert!(writes(&log).is_empty(), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn each_way_a_fork_is_not_ready_is_named_and_nothing_is_written() {
+        for (fork, why) in [
+            (Fork::NoPush, "no push access to ed/this-week-in-rust"),
+            (Fork::NoApp, "app not installed on ed"),
+            (
+                Fork::NotListed,
+                "ed/this-week-in-rust not among the installation's repositories",
+            ),
+            (Fork::ReadOnly, "contents: write"),
+        ] {
+            let (result, log) = run_fork(Mock {
+                fork,
+                ..Default::default()
+            })
+            .await;
+            let Err(Refused::NoFork { missing, .. }) = &result else {
+                panic!("{result:?}");
+            };
+            assert!(
+                missing.iter().any(|m| m.contains(why)),
+                "{missing:?} vs {why}"
+            );
+            assert!(writes(&log).is_empty(), "{log:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_forks_default_branch_is_never_the_section_branch() {
+        let (result, log) = run_fork(Mock {
+            fork_default: BRANCH,
+            ..Default::default()
+        })
+        .await;
+        assert!(matches!(result, Err(Refused::Unsafe(_))), "{result:?}");
+        assert!(writes(&log).is_empty(), "{log:?}");
+    }
+
+    #[test]
+    fn the_preview_needs_a_saved_ready_check_of_this_fork() {
+        let check = |fork: &str, missing: Vec<String>| github_app::ForkCheck {
+            checked_at: chrono::Utc::now(),
+            fork: fork.into(),
+            missing,
+        };
+        let fork = "ed/this-week-in-rust";
+        let ready = stored_fork_missing(Some(check("Ed/This-Week-In-Rust", vec![])), fork);
+        assert_eq!(ready, Vec::<String>::new());
+        assert_eq!(stored_fork_missing(None, fork), ["not checked yet"]);
+        assert_eq!(
+            stored_fork_missing(Some(check("ed/other", vec![])), fork),
+            ["not checked yet"]
+        );
+        assert_eq!(
+            stored_fork_missing(Some(check(fork, vec!["no push access".into()])), fork),
+            ["no push access"]
+        );
+    }
+
+    #[test]
+    fn head_keys_ignore_case_and_keep_the_twir_repos_old_key() {
+        assert_eq!(
+            head_key("Ed/This-Week-In-Rust", BRANCH),
+            head_key("ed/this-week-in-rust", BRANCH)
+        );
+        assert_ne!(
+            head_key("ed/this-week-in-rust", BRANCH),
+            head_key(github::repo(), BRANCH)
+        );
+        assert_eq!(
+            head_key(&github::repo().to_uppercase(), BRANCH),
+            format!("section_pr_head:{BRANCH}")
+        );
+    }
+
+    #[test]
+    fn the_twir_repo_wins_once_the_app_can_open_the_pr_there() {
+        assert_eq!(Target::pick(Some(&app("write")), "ed"), Target::Upstream);
+        let fork = Target::Fork("ed/this-week-in-rust".into());
+        assert_eq!(Target::pick(Some(&app("read")), "ed"), fork);
+        assert_eq!(Target::pick(None, "ed"), fork);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_written_without_a_fork_the_app_can_push_to() {
+        let (result, log) = run_fork(Mock {
+            fork: Fork::Missing,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err(Refused::NoFork {
+                fork: "ed/this-week-in-rust".into(),
+                missing: vec![format!(
+                    "no fork of {} at ed/this-week-in-rust",
+                    github::repo()
+                )],
+            })
+        );
+        assert!(writes(&log).is_empty(), "{log:?}");
+    }
+
     #[test]
     fn already_matching_file_needs_no_commit() {
         let mut snap = snapshot();
@@ -1785,6 +2294,7 @@ Each submitted link should be of the form:
             recorded: None,
             blocked: None,
             preview: Some(Preview {
+                fork: None,
                 fingerprint: "0123456789abcdef".into(),
                 branch: snap.branch(),
                 branch_exists: false,

@@ -219,7 +219,8 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
   <summary><span class="layer-title">The section PR</span><span class="layer-hint">the export as a PR, posted as you</span></summary>
   <div class="layer-body">
     <p>Instead of pasting the export, open it as a PR. <b>Preview section PR</b> on the Draft page shows the diff, the commits and the links you'll approve. Nothing is written before you confirm.
-    It needs the GitHub App with <b>Contents</b> and <b>Pull requests: read &amp; write</b>; the home page shows whether it has them.</p>
+    It needs the GitHub App with <b>Contents</b> and <b>Pull requests: read &amp; write</b>; the home page shows whether it has them.
+    Until then, the branch goes to <b>your fork</b> instead: fork the repo under your account (keep its name) and install the app on just that fork. twix pushes the branch there and links you to GitHub's page for opening the PR, already filled in; Open it right away: twix picks the PR up once you've opened it, and only then locks voting. Links nobody voted on get your ✓ as soon as the branch is pushed. If you push to that branch yourself (or use GitHub's "Update branch"), twix no longer picks the PR up; preview and push again instead. The home page shows whether your fork is ready.</p>
     <figure>
     <div class="diagram">
 <svg class="dg" viewBox="0 0 950 300" role="img" aria-labelledby="spr-title">
@@ -665,6 +666,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
       <li><b>Closing PRs</b> needs our GitHub App to have the <b>Pull requests: read &amp; write</b> permission and to be installed on <code>rust-lang/this-week-in-rust</code>.
       The sign-in acts as the editor, so they also need triage or write access to that repo.</li>
       <li>The <b>section PR</b> also needs <b>Contents: read &amp; write</b>, and the editor needs write access. It only writes the <code>community-updates-…</code> branch and its PR.
+      Without the app on the TWIR repo, it writes that branch to the editor's own fork, where the app is installed, and the editor opens the PR.
       Closing PRs and the section PR are the only things twix writes to GitHub.</li>
       <li>On the <b>outbound</b> side, twix calls the GitHub API, fetches the TWIR repo with git and loads the links you submit.</li>
     </ul>

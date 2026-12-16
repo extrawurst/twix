@@ -696,3 +696,54 @@ async fn merged_pr_votes_and_collapses_carry_to_the_draft() {
     // Once per link: a second run changes nothing.
     assert_eq!(carry_pr_votes(conn).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn a_section_pr_opened_from_a_fork_is_recorded_once() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+    editor(conn, "zz-forker", Role::Editor).await;
+    let date = chrono::NaiveDate::from_ymd_opt(9999, 12, 29).unwrap();
+    let issue = upsert_issue(conn, "9999-12-29-zz-fork.md", Some(99_996), date, false)
+        .await
+        .unwrap();
+    let branch = "community-updates-99996";
+    // Logins are matched case-insensitively; an unknown account or issue records nothing.
+    assert!(
+        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "nobody-zz", 99_996)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "zz-forker", 12_345_678)
+            .await
+            .unwrap()
+    );
+    assert!(
+        adopt_fork_section_pr(conn, 999_980, branch, "c1", "ZZ-Forker", 99_996)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "zz-forker", 99_996)
+            .await
+            .unwrap()
+    );
+    let pr = section_pr(conn, issue).await.unwrap().unwrap();
+    assert_eq!(
+        (pr.pr_number, pr.opened_by.as_str()),
+        (999_980, "zz-forker")
+    );
+    assert!(pr.locks_voting());
+    // A second fork PR for the same issue waits while the first is open.
+    assert!(
+        !adopt_fork_section_pr(conn, 999_981, branch, "c2", "zz-forker", 99_996)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        section_pr(conn, issue).await.unwrap().unwrap().pr_number,
+        999_980
+    );
+}

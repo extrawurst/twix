@@ -52,10 +52,14 @@
         {% when Some(m) %}<td class="{% if m.is_empty() %}good{% else %}bad{% endif %}">{% if m.is_empty() %}✓{% else %}✗{% endif %}</td>
         {% endmatch %}
         <td>{{ f.name }}{% if f.planned %} <span class="muted small">(planned)</span>{% endif %}
-          {% if let Some(m) = missing %}{% if !m.is_empty() %}<br><span class="muted small">Missing: {{ m.join(", ") }}</span>{% endif %}{% endif %}</td>
+          {% if let Some(m) = missing %}{% if !m.is_empty() %}<br><span class="muted small">Missing: {{ m.join(", ") }}</span>{% endif %}{% endif %}
+          {% if f.name == crate::github_app::OPEN_SECTION_PR.name %}{% if let Some(fk) = fork %}<br>
+          {% if fk.missing.is_empty() %}<span class="good">✓</span> <span class="small">via your fork <a href="https://github.com/{{ fk.fork }}" target="_blank" rel="noopener noreferrer">{{ fk.fork }}</a></span>
+          {% else %}<span class="muted small">Or via your fork {{ fk.fork }}, missing: {{ fk.missing.join(", ") }}</span>{% endif %}{% endif %}{% endif %}</td>
       </tr>
       {% endfor %}
     </table>
+    {% if let Some(d) = app %}{% if !d.allows(&crate::github_app::OPEN_SECTION_PR) && !fork_ok() %}<p class="muted small">Until then, editors open the section PR from their own fork: fork {{ crate::github::repo() }} under your account (keep the name) and install the app on just that fork.</p>{% endif %}{% endif %}
     {% if !fresh %}<p class="muted small">{% if let Some(d) = app %}Last checked {{ checked_ago }} by @{{ d.checked_by }}.{% else %}Not checked yet.{% endif %}
       {% if let Some(me) = me %}{% if !me.can_edit() %}Editors and admins can run the check.{% endif %}{% endif %}</p>{% endif %}
     {% if let Some(me) = me %}{% if me.can_edit() && !fresh %}

@@ -13,7 +13,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use crate::{
-    AppState, git, github, history, import, links,
+    AppState, git, github, history, import, links, section_pr,
     store::{self, PrState},
     twir,
 };
@@ -85,7 +85,7 @@ struct Cache {
 /// A section PR branch in the repo itself, e.g. one whose recording here failed. Only people
 /// with push access can make those, so contributors can't hide a PR this way.
 fn is_section_branch(head: &github::Head) -> bool {
-    head.branch.starts_with("community-updates-")
+    head.branch.starts_with(section_pr::BRANCH_PREFIX)
         && head
             .repo
             .as_ref()
@@ -191,16 +191,19 @@ pub async fn sync(state: &AppState) -> Result<String> {
     let sections = history::community_sections(state).await?;
 
     let mut conn = state.pool.get().await?;
-    let section = store::section_pr_numbers(&mut conn).await?;
+    let mut section = store::section_pr_numbers(&mut conn).await?;
+    let adopted = adopt_fork_section_prs(&mut conn, &prs, &section).await?;
+    section.extend(adopted);
     let editors = store::editor_logins(&mut conn).await?;
     let (mut proposed, mut failed) = (0, 0);
     let mut editorial = Vec::new();
     // One bad PR mustn't block the others; any failure leaves the cache cold, so it's retried.
     // Section PRs aren't contributors' PRs: the draft page shows them on their own.
-    for pr in prs
-        .iter()
-        .filter(|p| !section.contains(&p.number) && !is_section_branch(&p.head))
-    {
+    for pr in prs.iter().filter(|p| {
+        !section.contains(&p.number)
+            && !is_section_branch(&p.head)
+            && !is_editors_fork_section(p, &editors)
+    }) {
         match sync_pr(&mut conn, &dir, &sections, &editors, pr).await {
             Ok(Synced::Links(n)) => proposed += n,
             Ok(Synced::Editorial(e)) => editorial.push(e),
@@ -248,6 +251,71 @@ pub async fn sync(state: &AppState) -> Result<String> {
         summary.push_str(&format!(" {failed} PRs failed; see logs."));
     }
     Ok(summary)
+}
+
+/// A section branch in an editor's fork, opened by them, but not (or not yet) recorded, e.g.
+/// after they pushed to it themselves. Its links are the section's, not a contributor's.
+fn is_editors_fork_section(pr: &github::Pr, editors: &HashSet<String>) -> bool {
+    fork_section_candidate(pr).is_some_and(|(_, owner, _)| editors.contains(&owner.to_lowercase()))
+}
+
+/// An open PR that may be a section PR an editor opened from their fork: a section branch in
+/// someone's fork, opened by that fork's owner (anyone could open a PR from that branch).
+/// Returns (fork, owner, issue number).
+fn fork_section_candidate(pr: &github::Pr) -> Option<(&str, &str, i32)> {
+    let fork = pr.head.repo.as_ref()?.full_name.as_str();
+    if fork.eq_ignore_ascii_case(github::repo()) {
+        return None;
+    }
+    let issue = pr
+        .head
+        .branch
+        .strip_prefix(section_pr::BRANCH_PREFIX)?
+        .parse::<i32>()
+        .ok()?;
+    let owner = fork.split_once('/')?.0;
+    let author = pr.user.as_ref()?.login.as_str();
+    author
+        .eq_ignore_ascii_case(owner)
+        .then_some((fork, owner, issue))
+}
+
+/// Section PRs editors opened on GitHub from the branch twix pushed to their fork: recorded
+/// once their head is the commit pushed from here, so nobody else's PR can pass for one.
+async fn adopt_fork_section_prs(
+    conn: &mut store::Conn,
+    prs: &[github::Pr],
+    recorded: &HashSet<i32>,
+) -> Result<Vec<i32>> {
+    let mut adopted = Vec::new();
+    for pr in prs {
+        let Some((fork, owner, issue)) = fork_section_candidate(pr) else {
+            continue;
+        };
+        if recorded.contains(&pr.number) {
+            continue;
+        }
+        let key = section_pr::head_key(fork, &pr.head.branch);
+        if store::app_state_get(conn, &key).await?.as_deref() != Some(pr.head.sha.as_str()) {
+            continue;
+        }
+        if store::adopt_fork_section_pr(
+            conn,
+            pr.number,
+            &pr.head.branch,
+            &pr.head.sha,
+            owner,
+            issue,
+        )
+        .await?
+        {
+            tracing::info!(pr = pr.number, %fork, "section PR from a fork recorded");
+            adopted.push(pr.number);
+        } else {
+            tracing::warn!(pr = pr.number, %fork, "fork section PR not recorded: another is open, or unknown issue or editor");
+        }
+    }
+    Ok(adopted)
 }
 
 /// Keeps `section_prs.state` in step with GitHub, so voting reopens when a section PR is
@@ -443,4 +511,42 @@ async fn fetch(dir: &Path, prs: &[github::Pr]) -> Result<()> {
     ];
     args.extend(refs.iter().map(String::as_str));
     git::git(dir, &args).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github_mock;
+
+    fn from_fork(author: &str, fork: &str, branch: &str) -> github::Pr {
+        let mut pr = github_mock::pr(7);
+        pr["user"]["login"] = author.into();
+        pr["head"]["ref"] = branch.into();
+        pr["head"]["repo"] = serde_json::json!({ "full_name": fork });
+        serde_json::from_value(pr).unwrap()
+    }
+
+    #[test]
+    fn only_the_fork_owner_opening_a_section_branch_counts() {
+        let fork = "Ed/this-week-in-rust";
+        let mine = from_fork("ed", fork, "community-updates-682");
+        assert_eq!(fork_section_candidate(&mine), Some((fork, "Ed", 682)));
+        // Anyone can open a PR from someone else's fork branch.
+        assert_eq!(
+            fork_section_candidate(&from_fork("mallory", fork, "community-updates-682")),
+            None
+        );
+        assert_eq!(
+            fork_section_candidate(&from_fork("ed", fork, "patch-1")),
+            None
+        );
+        assert_eq!(
+            fork_section_candidate(&from_fork("ed", github::repo(), "community-updates-682")),
+            None
+        );
+        assert_eq!(
+            fork_section_candidate(&serde_json::from_value(github_mock::pr(7)).unwrap()),
+            None
+        );
+    }
 }

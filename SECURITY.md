@@ -37,16 +37,28 @@ writes are in one function, `open` in `src/section_pr.rs`:
   ref is ever written, the default branch included (a test checks every write the run makes);
 - `POST /pulls` from that branch into the default branch, only if no PR from it is open.
 
+Until the GitHub App may write to the TWIR repo, the same commits and ref go to the editor's own
+fork instead (`{login}/{repo name}`, `section_pr::Target`), and there is no `POST /pulls`: the
+editor opens the PR on GitHub from a prefilled link. The TWIR repo is then only read, with the
+server token. The open-PR sync records that PR as the section PR only if the fork's owner opened
+it, its head is the commit twix pushed to that fork, and no other section PR for the issue is
+open; a PR from that branch by anyone else blocks the run. The scan for contributor links skips
+section branches in editors' forks, recorded or not. Links nobody voted on get the editor's ✓ when the branch is pushed, but voting
+only locks once the sync has recorded the PR.
+
 They run only:
 
 1. after an editor or admin reviews the preview (`/community/section-pr`), confirms and signs in
    with GitHub again, never twice at once;
-2. if the stored GitHub App check shows contents and pull requests write access;
-3. if the editor's own GitHub account has push access to the repo (`GET /repos/{repo}`);
+2. if the stored GitHub App check shows contents and pull requests write access, or, for a fork,
+   if the fork's parent is the TWIR repo and the app is installed on it with contents write
+   (`GET /user/installations`);
+3. if the editor's own GitHub account has push access to the repo or fork (`GET /repos/{repo}`);
 4. if everything that would be written still matches the preview (a fingerprint of it travels in
    the encrypted sign-in cookie), the draft file has its community section, and every link in it
    is known to twix;
-5. if no branch name, commit message or PR text mentions twix.
+5. if no branch name, commit message or PR text mentions twix;
+6. if no other section PR for the issue is still open.
 
 All reads come before the first write, and the ref only moves once every commit exists. The
 client follows no redirects. Only after GitHub accepted everything does twix record the PR in
@@ -58,9 +70,13 @@ client follows no redirects. Only after GitHub accepted everything does twix rec
   database or a cookie, and never logged. It stays in memory for that one request, or for the
   background job it starts.
 - **Used for**, depending on why you signed in: `GET /user` to identify you, then one of:
-  - the GitHub App check (`github_app::diagnose`): which installations of the app you can see;
+  - the GitHub App check (`github_app::diagnose`, `github_app::fork_missing`): which
+    installations of the app you can see, and whether your fork can take the section branch;
   - one PR close (`close_pr::close`): the requests above, and nothing else;
-  - one section PR (`section_pr::open`): the requests above plus the reads they're built from;
+  - one section PR (`section_pr::open`): the requests above plus the reads they're built from.
+    Through a fork, your token only reads the fork (`GET /repos/{fork}`, `/user/installations`)
+    and writes to it; the TWIR repo is read with the server token, or without one when
+    `GITHUB_TOKEN` is unset (GitHub then allows 60 requests an hour);
   - an admin's PR history scan (`history::graphql_page`): GraphQL reads of the repo's PRs.
 - Every GitHub API request goes through `github::request`. `Auth::User` marks the ones that
   carry your token: `grep -rn "Auth::User" src`. Every write goes through `github::write`,

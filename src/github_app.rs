@@ -38,6 +38,22 @@ pub struct Install {
     pub permissions: BTreeMap<String, String>,
 }
 
+impl Install {
+    /// Permissions below what `needs` asks for.
+    fn missing(&self, needs: &[(&str, &str)]) -> Vec<String> {
+        needs
+            .iter()
+            .filter(|(name, want)| {
+                level(self.permissions.get(*name).map_or("", String::as_str)) < level(want)
+            })
+            .map(|(name, want)| match self.permissions.get(*name) {
+                Some(has) => format!("{name}: {want} (has {has})"),
+                None => format!("{name}: {want}"),
+            })
+            .collect()
+    }
+}
+
 /// A feature and the app permissions it needs on the repo.
 pub struct Feature {
     pub name: &'static str,
@@ -91,16 +107,7 @@ impl Diagnosis {
                 github::repo()
             )];
         }
-        needs
-            .iter()
-            .filter(|(name, want)| {
-                level(i.permissions.get(*name).map_or("", String::as_str)) < level(want)
-            })
-            .map(|(name, want)| match i.permissions.get(*name) {
-                Some(has) => format!("{name}: {want} (has {has})"),
-                None => format!("{name}: {want}"),
-            })
-            .collect()
+        i.missing(needs)
     }
 
     /// An editor whose token can't see the installation must not hide it from everyone:
@@ -161,6 +168,96 @@ pub async fn diagnose(
     token: &str,
     login: &str,
 ) -> anyhow::Result<Diagnosis> {
+    let (seen_on, install) = installation(http, api, token, github::repo()).await?;
+    Ok(Diagnosis {
+        checked_at: Utc::now(),
+        checked_by: login.to_owned(),
+        seen_on,
+        install,
+    })
+}
+
+/// The editor's own fork, which the section PR uses until the app is on the TWIR repo.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ForkCheck {
+    pub checked_at: DateTime<Utc>,
+    /// "login/name", named like the TWIR repo.
+    pub fork: String,
+    /// What keeps twix from pushing the section branch there; empty means it can.
+    pub missing: Vec<String>,
+}
+
+pub fn fork_of(login: &str) -> String {
+    format!("{login}/{}", github::name())
+}
+
+fn fork_key(login: &str) -> String {
+    format!("github_app_fork:{}", login.to_ascii_lowercase())
+}
+
+pub async fn load_fork(conn: &mut store::Conn, login: &str) -> anyhow::Result<Option<ForkCheck>> {
+    Ok(store::app_state_get(conn, &fork_key(login))
+        .await?
+        .and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+/// The fork as this user sees it, and what keeps the app from pushing there: it must be a
+/// fork of the TWIR repo they can push to, with the app installed on it with contents write.
+pub async fn fork_missing(
+    http: &reqwest::Client,
+    api: &str,
+    token: &str,
+    fork: &str,
+) -> anyhow::Result<(Option<github::RepoInfo>, Vec<String>)> {
+    let info = github::repo_info_of(http, api, fork, Auth::User(token))
+        .await
+        .map_err(anyhow::Error::msg)?
+        .filter(|i| {
+            i.parent
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(github::repo()))
+        });
+    let missing = match &info {
+        None => vec![format!("no fork of {} at {fork}", github::repo())],
+        Some(i) if !i.push => vec![format!("no push access to {fork}")],
+        Some(_) => {
+            let owner = fork.split_once('/').map_or("", |(o, _)| o);
+            match installation(http, api, token, fork).await?.1 {
+                None => vec![format!("app not installed on {owner}")],
+                Some(i) if !i.repo_included => {
+                    vec![format!("{fork} not among the installation's repositories")]
+                }
+                Some(i) => i.missing(&[("contents", "write")]),
+            }
+        }
+    };
+    Ok((info, missing))
+}
+
+/// Saves what the last look at this editor's fork found, for the home page and the preview.
+pub async fn save_fork(
+    conn: &mut store::Conn,
+    login: &str,
+    fork: &str,
+    missing: Vec<String>,
+) -> anyhow::Result<()> {
+    let f = ForkCheck {
+        checked_at: Utc::now(),
+        fork: fork.to_owned(),
+        missing,
+    };
+    store::app_state_set(conn, &fork_key(login), &serde_json::to_string(&f)?).await
+}
+
+/// The accounts the app is installed on that this user's token sees, and the installation on
+/// `full_name`'s owner, if any.
+async fn installation(
+    http: &reqwest::Client,
+    api: &str,
+    token: &str,
+    full_name: &str,
+) -> anyhow::Result<(Vec<String>, Option<Install>)> {
+    let owner = full_name.split_once('/').map_or("", |(o, _)| o);
     let get = |url: String| github::request(http, reqwest::Method::GET, &url, Auth::User(token));
     let list: Installations = get(format!("{api}/user/installations?per_page=100"))
         .send()
@@ -177,7 +274,7 @@ pub async fn diagnose(
     if let Some(i) = list
         .installations
         .into_iter()
-        .find(|i| i.account.login.eq_ignore_ascii_case(github::owner()))
+        .find(|i| i.account.login.eq_ignore_ascii_case(owner))
     {
         let repo_included = i.repository_selection == "all" || {
             let repos: Repos = get(format!(
@@ -192,7 +289,7 @@ pub async fn diagnose(
             repos
                 .repositories
                 .iter()
-                .any(|r| r.full_name.eq_ignore_ascii_case(github::repo()))
+                .any(|r| r.full_name.eq_ignore_ascii_case(full_name))
         };
         install = Some(Install {
             selection: i.repository_selection,
@@ -200,12 +297,7 @@ pub async fn diagnose(
             permissions: i.permissions,
         });
     }
-    Ok(Diagnosis {
-        checked_at: Utc::now(),
-        checked_by: login.to_owned(),
-        seen_on,
-        install,
-    })
+    Ok((seen_on, install))
 }
 
 /// "Check now": signs in again for a fresh token, since twix keeps none.
@@ -230,19 +322,36 @@ pub async fn check(state: &AppState, user: &db::User, token: &str) -> &'static s
         if load(&mut conn).await?.is_none_or(|last| d.replaces(&last)) {
             store::app_state_set(&mut conn, KEY, &serde_json::to_string(&d)?).await?;
         }
-        anyhow::Ok(d.allows(&CLOSE_PRS))
+        anyhow::Ok(d)
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(10), run).await {
-        Ok(Ok(can_close)) => {
+    let result = match tokio::time::timeout(std::time::Duration::from_secs(10), run).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow::anyhow!("timed out")),
+    };
+    // The fork only matters while the app can't write to the TWIR repo. A failed look at it
+    // leaves no result, so the home page keeps offering "Check now".
+    if let Ok(d) = &result
+        && !d.allows(&OPEN_SECTION_PR)
+    {
+        let fork = fork_of(&user.github_login);
+        let look = async {
+            let (_, missing) = fork_missing(&state.http, github::API, token, &fork).await?;
+            let mut conn = state.pool.get().await?;
+            save_fork(&mut conn, &user.github_login, &fork, missing).await
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(10), look).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, %fork, "fork check failed"),
+            Err(_) => tracing::warn!(%fork, "fork check timed out"),
+        }
+    }
+    match result.map(|d| d.allows(&CLOSE_PRS)) {
+        Ok(can_close) => {
             tracing::info!(can_close, "GitHub App check");
             "/#github-app"
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             tracing::warn!(error = %e, "GitHub App check failed");
-            "/?check=failed#github-app"
-        }
-        Err(_) => {
-            tracing::warn!("GitHub App check timed out");
             "/?check=failed#github-app"
         }
     }

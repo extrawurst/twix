@@ -68,9 +68,17 @@ struct LandingPage {
     checked_ago: String,
     /// Per feature: None until checked, else what's missing.
     features: Vec<(&'static crate::github_app::Feature, Option<Vec<String>>)>,
+    /// The signed-in editor's fork, which the section PR uses until the app is on the TWIR repo.
+    fork: Option<crate::github_app::ForkCheck>,
     check_failed: bool,
     /// Checked in the last few minutes, e.g. at this sign-in: no need to offer "Check now".
     fresh: bool,
+}
+
+impl LandingPage {
+    fn fork_ok(&self) -> bool {
+        self.fork.as_ref().is_some_and(|f| f.missing.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
@@ -94,18 +102,30 @@ pub async fn login_page(
         (Some(s), Ok(mut conn)) => db::session_user(&mut conn, &s).await.ok().flatten(),
         _ => None,
     };
-    let mut app = None;
-    if me.is_some()
+    let (mut app, mut fork, mut fork_needed) = (None, None, false);
+    if let Some(me) = &me
         && let Ok(mut conn) = state.pool.get().await
     {
         app = crate::github_app::load(&mut conn).await.ok().flatten();
+        let upstream = app
+            .as_ref()
+            .is_some_and(|d| d.allows(&crate::github_app::OPEN_SECTION_PR));
+        if me.can_edit() && !upstream {
+            fork_needed = true;
+            fork = crate::github_app::load_fork(&mut conn, &me.github_login)
+                .await
+                .ok()
+                .flatten();
+        }
     }
     let checked_ago = app
         .as_ref()
         .map_or_default(|d| crate::items::ago(chrono::Utc::now() - d.checked_at));
+    // A fork that couldn't be looked at keeps "Check now" on offer: the preview points here.
     let fresh = app
         .as_ref()
-        .is_some_and(|d| chrono::Utc::now() - d.checked_at < chrono::TimeDelta::minutes(5));
+        .is_some_and(|d| chrono::Utc::now() - d.checked_at < chrono::TimeDelta::minutes(5))
+        && (fork.is_some() || !fork_needed);
     let features = crate::github_app::FEATURES
         .iter()
         .map(|f| (f, app.as_ref().map(|d| d.missing(f.needs))))
@@ -115,6 +135,7 @@ pub async fn login_page(
         app,
         checked_ago,
         features,
+        fork,
         fresh,
         check_failed: q.check.as_deref() == Some("failed"),
     })

@@ -272,6 +272,8 @@ pub struct RepoInfo {
     pub push: bool,
     /// Whether the token's user may close PRs: triage or more.
     pub triage: bool,
+    /// "owner/name" of the repo it was forked from, if it's a fork.
+    pub parent: Option<String>,
 }
 
 pub async fn repo_info(
@@ -279,10 +281,25 @@ pub async fn repo_info(
     api: &str,
     auth: Auth<'_>,
 ) -> Result<RepoInfo, String> {
+    repo_info_of(http, api, repo(), auth).await.and_then(found)
+}
+
+/// Like `repo_info` for any repo; None when it doesn't exist or the token can't see it.
+pub async fn repo_info_of(
+    http: &reqwest::Client,
+    api: &str,
+    full_name: &str,
+    auth: Auth<'_>,
+) -> Result<Option<RepoInfo>, String> {
     #[derive(Deserialize)]
     struct Repo {
         default_branch: String,
         permissions: Option<Permissions>,
+        parent: Option<Parent>,
+    }
+    #[derive(Deserialize)]
+    struct Parent {
+        full_name: String,
     }
     #[derive(Deserialize)]
     struct Permissions {
@@ -295,13 +312,18 @@ pub async fn repo_info(
         #[serde(default)]
         triage: bool,
     }
-    let repo: Repo = found(get_optional(http, &format!("{api}/repos/{}", repo()), auth).await?)?;
+    let Some(repo): Option<Repo> =
+        get_optional(http, &format!("{api}/repos/{full_name}"), auth).await?
+    else {
+        return Ok(None);
+    };
     let p = repo.permissions;
-    Ok(RepoInfo {
+    Ok(Some(RepoInfo {
         default_branch: repo.default_branch,
         push: p.as_ref().is_some_and(|p| p.push),
         triage: p.is_some_and(|p| p.admin || p.maintain || p.push || p.triage),
-    })
+        parent: repo.parent.map(|p| p.full_name),
+    }))
 }
 
 /// A pull request as the REST API returns it.

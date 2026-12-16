@@ -161,8 +161,6 @@ struct IndexPage {
     editorial: Option<crate::open_prs::EditorialPr>,
     /// A community PR is open (or ours merged), so votes can't change.
     voting_locked: bool,
-    /// There's a draft and the app may write contents and PRs.
-    can_open_section: bool,
     back: &'static str,
 }
 
@@ -196,10 +194,7 @@ pub async fn index(
     let can_close = app
         .as_ref()
         .is_some_and(|d| d.allows(&crate::github_app::CLOSE_PRS));
-    let can_open_section = draft_id.is_some()
-        && app
-            .as_ref()
-            .is_some_and(|d| d.allows(&crate::github_app::OPEN_SECTION_PR));
+    // Without the app on the TWIR repo, editors go through their fork.
     let section_pr = match draft_id {
         Some(id) => store::section_pr(&mut conn, id).await?.map(|s| {
             let updated = ago(chrono::Utc::now() - s.updated_at);
@@ -267,7 +262,6 @@ pub async fn index(
         section_state,
         editorial,
         voting_locked,
-        can_open_section,
         back: filter.href(),
         me,
     }))
