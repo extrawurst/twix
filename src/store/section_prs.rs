@@ -10,7 +10,7 @@ use diesel::{
 };
 use diesel_async::{AsyncConnection, RunQueryDsl};
 
-use super::{Conn, PrState, credit::VOTER_COUNTS};
+use super::{Conn, PrState};
 use crate::schema::section_prs;
 
 #[derive(Debug, Clone, QueryableByName)]
@@ -137,25 +137,19 @@ pub struct NewSectionPr<'a> {
     pub head_sha: &'a str,
 }
 
-/// After GitHub accepted the section PR: records it (a new PR number adds a row, so older
-/// ones stay excluded from the scan), drops its scan rows, and approves the exported `items`
-/// and open-PR `pr_links` nobody approved yet as the editor. Returns how many it approved.
-pub async fn record_section_pr(
-    conn: &mut Conn,
-    pr: &NewSectionPr<'_>,
-    items: &[i32],
-    pr_links: &[i32],
-) -> Result<usize> {
+/// After GitHub accepted the section PR: records it (a new PR number adds a row). Its links get
+/// their approver from the PR history once it merges, like any editor's batch PR.
+pub async fn record_section_pr(conn: &mut Conn, pr: &NewSectionPr<'_>) -> Result<()> {
     conn.transaction::<_, anyhow::Error, _>(async |conn| {
         diesel::sql_query(
             "INSERT INTO section_prs (issue_id, pr_number, branch, opened_by, updated_by, head_sha)
-             VALUES ($1, $2, $3, $4, $4, $5)
-             ON CONFLICT (pr_number) DO UPDATE SET
-                branch = EXCLUDED.branch,
-                updated_by = EXCLUDED.updated_by,
-                updated_at = now(),
-                head_sha = EXCLUDED.head_sha,
-                state = 'OPEN'",
+         VALUES ($1, $2, $3, $4, $4, $5)
+         ON CONFLICT (pr_number) DO UPDATE SET
+            branch = EXCLUDED.branch,
+            updated_by = EXCLUDED.updated_by,
+            updated_at = now(),
+            head_sha = EXCLUDED.head_sha,
+            state = 'OPEN'",
         )
         .bind::<Int4, _>(pr.issue_id)
         .bind::<Int4, _>(pr.pr_number)
@@ -164,42 +158,32 @@ pub async fn record_section_pr(
         .bind::<Text, _>(pr.head_sha)
         .execute(conn)
         .await?;
-        diesel::delete(
-            crate::schema::pr_submissions::table
-                .filter(crate::schema::pr_submissions::pr_number.eq(pr.pr_number)),
-        )
-        .execute(conn)
-        .await?;
-        approve_links(conn, pr.editor_id, items, pr_links).await
+        compile_section_rows(conn, Some(pr.pr_number)).await
     })
     .await
 }
 
-/// Approves the exported `items` and open-PR `pr_links` nobody approved yet as the editor.
-/// Returns how many it approved.
-pub async fn approve_links(
-    conn: &mut Conn,
-    editor_id: i32,
-    items: &[i32],
-    pr_links: &[i32],
-) -> Result<usize> {
-    let mut approved = 0;
-    for (ratings, col, targets, ids) in [
-        ("ratings", "item_id", "items", items),
-        ("pr_link_ratings", "pr_link_id", "pr_links", pr_links),
-    ] {
-        approved += diesel::sql_query(approve(ratings, col, targets))
-            .bind::<Array<Int4>, _>(ids)
-            .bind::<Int4, _>(editor_id)
-            .execute(conn)
-            .await?;
-    }
-    Ok(approved)
+/// Section PR rows in the history, for one PR or all: its author compiled the section, so every
+/// row is bulk and credited to them; contributors' suggestions come from their own PRs. Runs
+/// whenever rows or section PRs are stored. A scan saving at the very moment a PR is recorded
+/// can miss it; the scan after its merge fixes that.
+pub(super) async fn compile_section_rows(conn: &mut Conn, pr_number: Option<i32>) -> Result<()> {
+    diesel::sql_query(
+        "UPDATE pr_submissions p SET bulk = true, github_login = p.pr_author
+         WHERE p.pr_number IN (SELECT pr_number FROM section_prs)
+           AND ($1::int4 IS NULL OR p.pr_number = $1)
+           AND p.pr_author <> ''
+           AND (NOT p.bulk OR p.github_login <> p.pr_author)",
+    )
+    .bind::<Nullable<Int4>, _>(pr_number)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Records a section PR that an editor opened on GitHub from the branch twix pushed to their
-/// fork, `owner`'s. Its links were approved at the push. False if it was already recorded,
-/// there's no such issue or editor, or another section PR for the issue is still open.
+/// fork, `owner`'s. False if it was already recorded, there's no such issue or editor, or another
+/// section PR for the issue is still open.
 pub async fn adopt_fork_section_pr(
     conn: &mut Conn,
     pr_number: i32,
@@ -224,26 +208,10 @@ pub async fn adopt_fork_section_pr(
         .bind::<Text, _>(owner)
         .execute(conn)
         .await?;
-        diesel::delete(
-            crate::schema::pr_submissions::table
-                .filter(crate::schema::pr_submissions::pr_number.eq(pr_number)),
-        )
-        .execute(conn)
-        .await?;
+        if added > 0 {
+            compile_section_rows(conn, Some(pr_number)).await?;
+        }
         Ok(added > 0)
     })
     .await
-}
-
-/// Editor $2's ✓ on the `targets` rows $1 that have no counting ✓ yet and no ✗ at all.
-fn approve(ratings: &'static str, col: &'static str, targets: &'static str) -> String {
-    format!(
-        "INSERT INTO {ratings} ({col}, editor_id, verdict)
-         SELECT t.id, $2, 'accepted' FROM {targets} t
-         WHERE t.id = ANY($1) AND NOT EXISTS (
-            SELECT 1 FROM {ratings} r JOIN users voter ON voter.id = r.editor_id AND {VOTER_COUNTS}
-            WHERE r.{col} = t.id AND r.verdict = 'accepted')
-         AND NOT EXISTS (SELECT 1 FROM {ratings} r WHERE r.{col} = t.id AND r.verdict = 'denied')
-         ON CONFLICT ({col}, editor_id) DO NOTHING"
-    )
 }

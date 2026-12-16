@@ -43,7 +43,7 @@ pub struct NewPrSubmission {
 }
 
 /// Atomically replaces the rows of the rescanned `prs` (all rows for `None`), so links a PR no
-/// longer adds disappear and pages never see a half-empty table. Section PRs never get rows.
+/// longer adds disappear and pages never see a half-empty table.
 pub async fn replace_pr_submissions(
     conn: &mut Conn,
     prs: Option<&[i32]>,
@@ -63,10 +63,7 @@ pub async fn replace_pr_submissions(
                 .execute(conn)
                 .await?;
         }
-        diesel::delete(ps::pr_submissions.filter(ps::pr_number.eq_any(section_numbers())))
-            .execute(conn)
-            .await?;
-        Ok(())
+        super::section_prs::compile_section_rows(conn, None).await
     })
     .await
 }
@@ -205,8 +202,8 @@ pub async fn set_pr_state(conn: &mut Conn, pr_number: i32, state: PrState) -> Re
     Ok(())
 }
 
-/// Votes on a merged PR's links carry over to the same link in an unpublished issue. Votes
-/// already cast on the draft item win.
+/// Votes on a merged PR's links carry over to the same link, also an edited one, in an
+/// unpublished issue. Votes already cast on the draft item win.
 pub async fn carry_pr_votes(conn: &mut Conn) -> Result<usize> {
     Ok(diesel::sql_query(format!(
         // Once per link: a vote an editor clears on the draft item must stay cleared.
@@ -214,14 +211,15 @@ pub async fn carry_pr_votes(conn: &mut Conn) -> Result<usize> {
             SELECT p.id, p.url_key FROM pr_links p
             WHERE p.pr_state = 'MERGED' AND NOT p.votes_carried
               AND EXISTS (SELECT 1 FROM items it JOIN issues i ON i.id = it.issue_id
-                          WHERE it.url_key = p.url_key AND NOT i.published)
+                          WHERE (it.url_key = p.url_key OR it.source_key = p.url_key)
+                            AND NOT i.published)
          ), done AS (
             UPDATE pr_links SET votes_carried = true WHERE id IN (SELECT id FROM due)
          ), collapsed AS (
             INSERT INTO item_skips (item_id, editor_id)
             SELECT it.id, s.editor_id FROM pr_link_skips s
             JOIN due p ON p.id = s.pr_link_id
-            JOIN items it ON it.url_key = p.url_key
+            JOIN items it ON it.url_key = p.url_key OR it.source_key = p.url_key
             JOIN issues i ON i.id = it.issue_id AND NOT i.published
             ON CONFLICT DO NOTHING
          )
@@ -230,7 +228,7 @@ pub async fn carry_pr_votes(conn: &mut Conn) -> Result<usize> {
          FROM pr_link_ratings r
          JOIN users voter ON voter.id = r.editor_id AND {VOTER_COUNTS}
          JOIN due p ON p.id = r.pr_link_id
-         JOIN items it ON it.url_key = p.url_key
+         JOIN items it ON it.url_key = p.url_key OR it.source_key = p.url_key
          JOIN issues i ON i.id = it.issue_id AND NOT i.published
          ORDER BY it.id, r.editor_id, r.created_at DESC
          ON CONFLICT DO NOTHING",
@@ -446,25 +444,54 @@ pub async fn record_pr_closure(
     .await
 }
 
-/// A PR closed as accepted: its links go into the draft as items submitted by the closing
-/// editor, with the PR's counting votes, as a merge would. None when there's no draft.
+/// Links of a PR closed as accepted: added to the draft, or already in another issue.
+#[derive(Debug, PartialEq)]
+pub struct ClosedLinks {
+    pub added: usize,
+    pub elsewhere: usize,
+}
+
+/// A PR closed as accepted: its links not yet in any issue go into the draft as items submitted
+/// by the closing editor, with the PR's counting votes, as a merge would. Links already in
+/// another issue stay there, and their PR-link votes keep counting for it. None without a draft.
 pub async fn add_closed_pr_links(
     conn: &mut Conn,
     pr_number: i32,
     editor_id: i32,
-) -> Result<Option<usize>> {
+) -> Result<Option<ClosedLinks>> {
     conn.transaction::<_, anyhow::Error, _>(async |conn| {
         let Some(draft) = current_draft(conn).await? else {
             return Ok(None);
         };
+        // An item for the link, also an edited one (source_key), in `issue_id` or not in it.
+        const ITEM_FOR: &str =
+            "items it WHERE (it.url_key = p.url_key OR it.source_key = p.url_key)";
+        #[derive(QueryableByName)]
+        struct Count {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            n: i64,
+        }
+        let elsewhere = diesel::sql_query(format!(
+            "SELECT count(*) AS n FROM pr_links p WHERE p.pr_number = $2
+               AND EXISTS (SELECT 1 FROM {ITEM_FOR} AND it.issue_id <> $1 AND NOT it.dropped)
+               AND NOT EXISTS (SELECT 1 FROM {ITEM_FOR} AND it.issue_id = $1)"
+        ))
+        .bind::<Int4, _>(draft.id)
+        .bind::<Int4, _>(pr_number)
+        .get_result::<Count>(conn)
+        .await?
+        .n;
         // Links already in the draft keep their item; they still get the votes below.
-        let added = diesel::sql_query(
+        let added = diesel::sql_query(format!(
             "INSERT INTO items (issue_id, url, url_key, domain, title, category, tags,
                                 author_github, submitted_by, source_key)
-             SELECT $1, url, url_key, domain, title, category, tags, author_github, $3, url_key
-             FROM pr_links WHERE pr_number = $2
-             ON CONFLICT (issue_id, url_key) DO NOTHING",
-        )
+             SELECT $1, p.url, p.url_key, p.domain, p.title, p.category, p.tags,
+                    p.author_github, $3, p.url_key
+             FROM pr_links p WHERE p.pr_number = $2
+               AND NOT EXISTS (SELECT 1 FROM {ITEM_FOR}
+                               AND (it.issue_id = $1 OR NOT it.dropped))
+             ON CONFLICT (issue_id, url_key) DO NOTHING"
+        ))
         .bind::<Int4, _>(draft.id)
         .bind::<Int4, _>(pr_number)
         .bind::<Int4, _>(editor_id)
@@ -477,7 +504,8 @@ pub async fn add_closed_pr_links(
              FROM pr_links p
              JOIN pr_link_ratings r ON r.pr_link_id = p.id
              JOIN users voter ON voter.id = r.editor_id AND {VOTER_COUNTS}
-             JOIN items it ON it.issue_id = $1 AND it.url_key = p.url_key
+             JOIN items it ON it.issue_id = $1
+                          AND (it.url_key = p.url_key OR it.source_key = p.url_key)
              WHERE p.pr_number = $2 AND NOT p.votes_carried
              ON CONFLICT DO NOTHING"
         ))
@@ -491,7 +519,8 @@ pub async fn add_closed_pr_links(
              SELECT it.id, s.editor_id
              FROM pr_links p
              JOIN pr_link_skips s ON s.pr_link_id = p.id
-             JOIN items it ON it.issue_id = $1 AND it.url_key = p.url_key
+             JOIN items it ON it.issue_id = $1
+                          AND (it.url_key = p.url_key OR it.source_key = p.url_key)
              WHERE p.pr_number = $2 AND NOT p.votes_carried
              ON CONFLICT DO NOTHING",
         )
@@ -499,11 +528,19 @@ pub async fn add_closed_pr_links(
         .bind::<Int4, _>(pr_number)
         .execute(conn)
         .await?;
-        diesel::update(pr_links::table.filter(pr_links::pr_number.eq(pr_number)))
-            .set(pr_links::votes_carried.eq(true))
-            .execute(conn)
-            .await?;
-        Ok(Some(added))
+        // Only links whose votes landed on a draft item: the others keep counting on the PR.
+        diesel::sql_query(format!(
+            "UPDATE pr_links p SET votes_carried = true
+             WHERE p.pr_number = $2 AND EXISTS (SELECT 1 FROM {ITEM_FOR} AND it.issue_id = $1)"
+        ))
+        .bind::<Int4, _>(draft.id)
+        .bind::<Int4, _>(pr_number)
+        .execute(conn)
+        .await?;
+        Ok(Some(ClosedLinks {
+            added,
+            elsewhere: usize::try_from(elsewhere)?,
+        }))
     })
     .await
 }

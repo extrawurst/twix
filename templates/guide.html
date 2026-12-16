@@ -111,7 +111,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
 
     <ul>
       <li>Vote ✓ or ✗. Click it again to take it back.</li>
-      <li>A link makes it into the export <b>unless someone denied it</b>: one ✗ is enough. Links nobody voted on are exported too, including links from contributor PRs that are still open (closing those can come later). Opening the section PR gives them your ✓. A link already in a published issue isn't exported again.</li>
+      <li>A link makes it into the export <b>unless someone denied it</b>: one ✗ is enough. Links nobody voted on are exported too, including links from contributor PRs that are still open (closing those can come later). Once the section PR merges and the PR scan has run (on its own with the server token, else an admin's), they count as approved by whoever opened it, unless an earlier merged PR already carried them. A link already in a published issue isn't exported again.</li>
       <li>Only votes of current editors and admins count. Votes of deactivated users and of readers stay stored but don't count, and aren't carried over.</li>
       <li>You can vote on PR links before they're merged, and the votes carry over.</li>
       <li>The <b>▾</b> at the start of a card's bar folds the card down to its bar, titles and the ✓/✗ marks, only for you. Nobody else sees it and it counts for nothing. <b>▸</b> opens it again and keeps your vote, so you can change it. On a PR card it covers all the PR's links. Voting collapses the entry for you too; a PR card folds once all its links are collapsed. When a PR is merged or closed as accepted, your collapse moves to the draft entry along with your vote.</li>
@@ -207,7 +207,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     </div>
     </figure>
     <ul>
-      <li><b>Accepted</b> adds the PR's links to the current draft, submitted by you, with their votes. Links already there stay as they are.</li>
+      <li><b>Accepted</b> adds the PR's links to the current draft, submitted by you, with their votes. Links already there stay as they are; links already in another issue aren't added again.</li>
       <li><b>If something fails:</b> a failed reply leaves the PR open; a failed close after the reply is posted tells you to close it by hand.</li>
       <li><b>Recorded</b> in <code>pr_closures</code> and listed on the Draft page for a week.</li>
       <li><b>The replies</b> are <code>responses/accepted.md</code> and <code>responses/not-accepted.md</code>: change them with a PR. <code>{author}</code> is the PR author; they must not mention twix (a test checks).</li>
@@ -218,9 +218,9 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
 <details class="layer">
   <summary><span class="layer-title">The section PR</span><span class="layer-hint">the export as a PR, posted as you</span></summary>
   <div class="layer-body">
-    <p>Instead of pasting the export, open it as a PR. <b>Preview section PR</b> on the Draft page shows the diff, the commits and the links you'll approve. Nothing is written before you confirm.
+    <p>Instead of pasting the export, open it as a PR. <b>Preview section PR</b> on the Draft page shows the diff, the commits and the links nobody voted on yet. Nothing is written before you confirm.
     It needs the GitHub App with <b>Contents</b> and <b>Pull requests: read &amp; write</b>; the home page shows whether it has them.
-    Until then, the branch goes to <b>your fork</b> instead: fork the repo under your account (keep its name) and install the app on just that fork. twix pushes the branch there and links you to GitHub's page for opening the PR, already filled in; Open it right away: twix picks the PR up once you've opened it, and only then locks voting. Links nobody voted on get your ✓ as soon as the branch is pushed. If you push to that branch yourself (or use GitHub's "Update branch"), twix no longer picks the PR up; preview and push again instead. The home page shows whether your fork is ready.</p>
+    Until then, the branch goes to <b>your fork</b> instead: fork the repo under your account (keep its name) and install the app on just that fork. twix pushes the branch there and links you to GitHub's page for opening the PR, already filled in; Open it right away: twix picks the PR up once you've opened it, and only then locks voting. If you push to that branch yourself (or use GitHub's "Update branch"), twix no longer picks the PR up; preview and push again instead. The home page shows whether your fork is ready.</p>
     <figure>
     <div class="diagram">
 <svg class="dg" viewBox="0 0 950 300" role="img" aria-labelledby="spr-title">
@@ -278,7 +278,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
       <li><b>Contributors keep their authorship:</b> a link from someone's PR comes in their original commit, but with our version of the line: the cleaned URL and any edits. If twix doesn't have that commit, your commit gets a <code>Co-authored-by</code> line for them.</li>
       <li><b>Your commit comes last:</b> it adds the links submitted here, drops denied ones and sorts them like the export.</li>
       <li><b>Only its own branch:</b> twix force-updates <code>community-updates-&lt;issue&gt;</code>, and only if its head is still twix's last push. If anyone else pushed to it, twix stops.</li>
-      <li><b>Afterwards:</b> the PR is recorded in <code>section_prs</code>, and links nobody voted on get your ✓.</li>
+      <li><b>Afterwards:</b> the PR is recorded in <code>section_prs</code>. Once it merges, a PR scan runs and credits the links nobody voted on to whoever opened it, like any editor's batch PR, unless an earlier merged PR already carried them.</li>
       <li><b>Voting</b> is locked while it's open, and also while an editorial PR is open (see <i>Editors on GitHub</i>).</li>
       <li><b>Safety:</b> a fresh GitHub sign-in, your push access checked, nothing written if anything changed since the preview, one run at a time. Nothing mentions twix; GitHub shows our app's badge.</li>
     </ul>
@@ -311,17 +311,17 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
       <li>Everyone who proposed a link gets credit, not just the first one.</li>
       <li>If the link made it into a published issue, it counts as <b>accepted</b>.</li>
       <li>If the PR was merged or closed and the link isn't in any issue, it counts as <b>not accepted</b>.</li>
-      <li>Our own fix-up PRs and larger batches of links we add ourselves aren't counted as suggestions. Neither is the section PR: contributors keep the credit from their own PRs.</li>
-      <li>A link that went through twix was approved by whoever gave it the first ✓. Opening the section PR gives your ✓ to the links nobody voted on.</li>
+      <li>Our own fix-up PRs and larger batches of links we add ourselves aren't counted as suggestions. Neither is the section PR: it only names who approved, and contributors keep the credit from their own PRs.</li>
+      <li>A link that went through twix was approved by whoever gave it the first ✓. Without a ✓, by whoever opened the section PR that published it.</li>
       <li>Once an issue is out, the markdown in the repo has the last word. A link that isn't in it no longer counts as <b>published</b>.</li>
     </ul>
     <details class="sublayer">
       <summary>The exact rules</summary>
       <ul>
-        <li>Suggestions are <code>pr_submissions</code> rows that aren't <code>bulk</code> (a commit adding more than 5 links). In merged PRs they're credited to the commit author, so contributors still get credit when an editor's batch PR carries their commit. In open and closed PRs they're credited to the PR author: anyone can put someone else's name on a commit, and a closed PR shouldn't count against them.</li>
+        <li>Suggestions are <code>pr_submissions</code> rows that aren't <code>bulk</code> (a commit adding more than 5 links, or any commit of a PR in <code>section_prs</code>). In merged PRs they're credited to the commit author, so contributors still get credit when an editor's batch PR carries their commit. In open and closed PRs they're credited to the PR author: anyone can put someone else's name on a commit, and a closed PR shouldn't count against them.</li>
         <li>An editor's merged proposal doesn't count when someone else's merged PR had the same link first: that's tidying the draft. Editors here are everyone who merged a PR or added links in bulk. Two outside contributors whose merged PRs had the same link both get credit.</li>
-        <li>PRs in <code>section_prs</code> never get <code>pr_submissions</code> rows: the scan skips them and recording one deletes any it had.</li>
-        <li>The approver is the first ✓ voter on the link (in <code>ratings</code>). Without votes, it's who merged the outside PR, or the author of the editor PR that carried the link.</li>
+        <li>Every row of a PR from <code>section_prs</code> is <code>bulk</code> and credited to the PR's author: they compiled the section. It only names the approver; contributors' suggestions come from their own PRs. This is applied whenever rows are saved or a section PR is recorded, whichever comes first.</li>
+        <li>The approver is the first ✓ voter on the link (in <code>ratings</code>). A ✓ on its line in a contributor PR (<code>pr_link_ratings</code>) counts too while it hasn't been copied to the link, if the voter has no vote on the link itself and it was cast after the issue before came out and at most a day after this one's date. Without votes, it's who merged the outside PR, or the author of the editor PR that carried the link, section PRs included.</li>
         <li>A link counts as accepted when it's in a published issue and not <code>dropped</code>. It counts as not accepted when the PR was merged or closed and the link isn't in any issue, including the draft.</li>
         <li>Green at 99% accepted or more, orange below that.</li>
       </ul>
@@ -457,15 +457,15 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
             <li>Fetches the open PRs' branches with git and reads the links they add under the community headings.</li>
             <li>Links are stored in <code>pr_links</code>, with the commit that added them, and votes in <code>pr_link_ratings</code>. Section PRs are skipped, but their state (open, merged, closed) is kept in <code>section_prs</code>.</li>
             <li>Editorial PRs (see <i>Editors on GitHub</i> under <i>Who can do what</i>) are skipped too. The Draft page shows them on their own line.</li>
-            <li>When a PR is merged, or closed here as accepted, the votes of current editors and admins are copied onto the link in the draft, once.</li>
+            <li>When a PR is merged, or closed here as accepted, the votes of current editors and admins are copied onto the link in the draft, once. A link that's already in another issue, also under an edited link, isn't added to the draft again, and its PR votes keep counting there.</li>
           </ul>
         </section>
         <section class="card">
           <h3><span class="num">4</span> PR history scan</h3>
           <ul>
-            <li>Only admins can start it. It uses their GitHub sign-in, which is only kept in memory for that run.</li>
-            <li>Fetches every PR branch ever opened and reads which links each commit added.</li>
-            <li>Stores who proposed what (and in which commit), how the PR ended, who merged it, and the last editor comment in <code>pr_submissions</code>. Section PRs are skipped.</li>
+            <li>Admins can start it with their GitHub sign-in, which is only kept in memory for that run. It also runs on its own, with the server's read-only token, when a section PR merges, and again on later syncs until one succeeds. Never before an admin's first scan, which reads every PR.</li>
+            <li>Fetches every PR branch ever opened and reads which links each commit added (a PR's first and last 60 commits).</li>
+            <li>Stores who proposed what (and in which commit), how the PR ended, who merged it, and the last editor comment in <code>pr_submissions</code>.</li>
             <li>A commit that adds more than 5 links is treated as an editor collecting links rather than a suggestion, and gets flagged <code>bulk</code>.</li>
           </ul>
         </section>

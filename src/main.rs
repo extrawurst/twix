@@ -127,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
             // PR history scan outside the web app, e.g. GITHUB_TOKEN=$(gh auth token) twix scan-prs
             "scan-prs" => {
                 let token = github::configured_token().context("GITHUB_TOKEN is not set")?;
-                history::run(&state, &token, full).await?
+                history::run(&state, github::Auth::User(&token), full).await?
             }
             // One open-PR sync, as the server does every 10 minutes.
             "sync-prs" => open_prs::sync(&state).await?,

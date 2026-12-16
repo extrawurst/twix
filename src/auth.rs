@@ -288,7 +288,8 @@ pub async fn callback(
                 if !user.is_admin() {
                     return Ok((StatusCode::FORBIDDEN, jar, "Admins only.").into_response());
                 }
-                crate::history::spawn(state.clone(), access_token, &user.github_login);
+                let _ =
+                    crate::history::spawn(state.clone(), Some(access_token), &user.github_login);
                 return Ok((jar, Redirect::to("/admin#history")).into_response());
             }
             // A plain sign-in (no purpose) or "Check now": both wait for the GitHub App check.

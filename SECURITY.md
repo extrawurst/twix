@@ -43,8 +43,8 @@ editor opens the PR on GitHub from a prefilled link. The TWIR repo is then only 
 server token. The open-PR sync records that PR as the section PR only if the fork's owner opened
 it, its head is the commit twix pushed to that fork, and no other section PR for the issue is
 open; a PR from that branch by anyone else blocks the run. The scan for contributor links skips
-section branches in editors' forks, recorded or not. Links nobody voted on get the editor's ✓ when the branch is pushed, but voting
-only locks once the sync has recorded the PR.
+section branches in editors' forks, recorded or not. Voting only locks once the sync has
+recorded the PR.
 
 They run only:
 
@@ -62,7 +62,8 @@ They run only:
 
 All reads come before the first write, and the ref only moves once every commit exists. The
 client follows no redirects. Only after GitHub accepted everything does twix record the PR in
-`section_prs` and add the editor's ✓ to exported links nobody approved yet.
+`section_prs`. Recording approves nothing: once the PR merges, the PR history scan credits the
+links nobody voted on to the PR's author, as for any editor's batch PR.
 
 ## Your GitHub token
 
@@ -81,8 +82,12 @@ client follows no redirects. Only after GitHub accepted everything does twix rec
 - Every GitHub API request goes through `github::request`. `Auth::User` marks the ones that
   carry your token: `grep -rn "Auth::User" src`. Every write goes through `github::write`,
   which always sends your token; `grep -rn "github::write" src` lists them.
-- The optional server `GITHUB_TOKEN` (`Auth::Public`) is only sent with GET requests for public
-  data, to raise rate limits, e.g. the section PR preview and its `GET /users/{login}` lookups.
+- The optional server `GITHUB_TOKEN` (`Auth::Public`) is only sent with reads of public data, to
+  raise rate limits: GET requests such as the section PR preview and its `GET /users/{login}`
+  lookups, and the GraphQL reads of the PR history scan that starts on its own when a section
+  PR merges, retried on later syncs until one succeeds (GraphQL needs a token, so without one
+  that scan is skipped and logged). It only runs after an admin's first scan, so it never
+  reads the whole history.
   Use a fine-grained token with "Public repositories (read-only)" and no permissions. If GitHub
   rejects it (401, or a 403 that isn't a rate limit), twix stops sending it, reads
   unauthenticated, and shows "GitHub token rejected" in the top bar; it re-checks every

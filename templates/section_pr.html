@@ -36,11 +36,11 @@
   </ol>
 </details>
 
-{% if !p.approve.is_empty() %}
+{% if !p.unvoted.is_empty() %}
 <details class="card fold">
-  <summary><h2>You'll approve {{ p.approve.len() }} link{% if p.approve.len() != 1 %}s{% endif %} nobody voted on</h2></summary>
-  <p class="muted small">They get your ✓ once GitHub accepted the {% if p.fork.is_some() %}branch{% else %}PR{% endif %}. Links that already have a ✓ keep theirs.</p>
-  <ul>{% for l in p.approve %}<li><a href="{{ l.url }}" target="_blank" rel="noopener noreferrer">{{ l.title }}</a> <span class="muted small">{{ l.category }}</span></li>{% endfor %}</ul>
+  <summary><h2>{{ p.unvoted.len() }} link{% if p.unvoted.len() != 1 %}s{% endif %} nobody voted on</h2></summary>
+  <p class="muted small">Once the PR merges, they count as approved by whoever opened it, like any batch PR, unless an earlier merged PR already carried them.</p>
+  <ul>{% for l in p.unvoted %}<li><a href="{{ l.url }}" target="_blank" rel="noopener noreferrer">{{ l.title }}</a> <span class="muted small">{{ l.category }}</span></li>{% endfor %}</ul>
 </details>
 {% endif %}
 

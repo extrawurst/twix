@@ -230,12 +230,34 @@ fn origin_laterals(key: &'static str) -> String {
     )
 }
 
-/// The first editor who voted ✓ on the item whose id is the SQL expression `item`: the approver
-/// of links that went through twix, whose section PR isn't in the PR history.
+/// The first editor who voted ✓ on the item whose id is the SQL expression `item`, or on its link
+/// in a contributor PR: such votes only move to the item once that PR is merged or closed as
+/// accepted. A PR-link ✓ counts only if it hasn't moved yet, its voter has no vote on the item
+/// (that one is their last word), and it was cast in this issue's cycle: after the issue before
+/// it came out, and at most a day after its date (a late release, a US evening), so a later
+/// tidy-up doesn't count. A vote in twix wins over the PR history, which names the batch PR's
+/// author.
 fn vote_approver(item: &'static str) -> String {
     format!(
-        "(SELECT e.github_login FROM ratings r JOIN users e ON e.id = r.editor_id
-          WHERE r.item_id = {item} AND r.verdict = 'accepted' ORDER BY r.created_at, e.id LIMIT 1)"
+        "(SELECT v.login FROM (
+            SELECT e.github_login AS login, r.created_at, e.id FROM ratings r
+            JOIN users e ON e.id = r.editor_id
+            WHERE r.item_id = {item} AND r.verdict = 'accepted'
+            UNION ALL
+            SELECT e.github_login, r.created_at, e.id FROM pr_link_ratings r
+            JOIN users e ON e.id = r.editor_id
+            JOIN pr_links pl ON pl.id = r.pr_link_id AND NOT pl.votes_carried
+            JOIN items vi ON vi.id = {item}
+                         AND (vi.url_key = pl.url_key OR vi.source_key = pl.url_key)
+            JOIN issues vis ON vis.id = vi.issue_id
+            WHERE r.verdict = 'accepted'
+              AND (r.created_at AT TIME ZONE 'UTC')::date <= vis.date + 1
+              AND NOT EXISTS (SELECT 1 FROM issues other WHERE other.published
+                              AND other.date < vis.date
+                              AND other.date > (r.created_at AT TIME ZONE 'UTC')::date)
+              AND NOT EXISTS (SELECT 1 FROM ratings own
+                              WHERE own.item_id = vi.id AND own.editor_id = r.editor_id)
+          ) v ORDER BY v.created_at, v.id LIMIT 1)"
     )
 }
 
@@ -652,7 +674,11 @@ pub async fn pr_events(conn: &mut Conn, key: &str) -> Result<Vec<PrEvent>> {
     Ok(diesel::sql_query(
         "SELECT pr_number, pr_state, github_login, pr_author, merged_by, reason, bulk,
                 pr_created_at::date AS date
-         FROM pr_submissions WHERE url_key = $1 ORDER BY pr_created_at, pr_number",
+         FROM pr_submissions s WHERE url_key = $1
+           -- A section PR closed unmerged was replaced, not a rejection of the link.
+           AND NOT (pr_state = 'CLOSED'
+                    AND EXISTS (SELECT 1 FROM section_prs sp WHERE sp.pr_number = s.pr_number))
+         ORDER BY pr_created_at, pr_number",
     )
     .bind::<Text, _>(key)
     .load(conn)
@@ -711,7 +737,7 @@ pub struct EditorSummary {
     /// Published links credited to them as approver, as on the Contributors tab.
     #[diesel(sql_type = BigInt)]
     pub approved: i64,
-    /// PRs they opened with a batch commit (more than 5 links).
+    /// Merged PRs they opened with a batch commit (more than 5 links), or as a section PR.
     #[diesel(sql_type = BigInt)]
     pub batch_prs: i64,
     #[diesel(sql_type = BigInt)]
@@ -728,7 +754,8 @@ pub enum EditorSort {
     Merged,
 }
 
-/// Everyone the history counts as an editor (merged a community PR or made a batch commit),
+/// Everyone the history counts as an editor (merged a community PR, made a batch commit or opened
+/// a section PR),
 /// with what they're credited for, to review that detection.
 pub async fn editor_summaries(conn: &mut Conn, sort: EditorSort) -> Result<Vec<EditorSummary>> {
     let order = match sort {
@@ -743,7 +770,7 @@ pub async fn editor_summaries(conn: &mut Conn, sort: EditorSort) -> Result<Vec<E
             UNION SELECT lower(github_login) FROM pr_submissions WHERE bulk
          ), bp AS (
             SELECT lower(pr_author) AS login, count(DISTINCT pr_number) AS batch_prs
-            FROM pr_submissions WHERE bulk GROUP BY 1
+            FROM pr_submissions WHERE bulk AND pr_state = 'MERGED' GROUP BY 1
          ), mg AS (
             SELECT lower(merged_by) AS login, count(DISTINCT pr_number) AS merged
             FROM pr_submissions WHERE merged_by IS NOT NULL GROUP BY 1
@@ -762,7 +789,7 @@ pub async fn editor_summaries(conn: &mut Conn, sort: EditorSort) -> Result<Vec<E
     .await?)
 }
 
-/// A PR with a batch commit, as attributed to its author.
+/// A merged PR with a batch commit, or a section PR, as attributed to its author.
 #[derive(Debug, QueryableByName)]
 pub struct BatchPr {
     #[diesel(sql_type = Int4)]
@@ -776,7 +803,8 @@ pub struct BatchPr {
     /// Links in its batch commits.
     #[diesel(sql_type = BigInt)]
     pub links: i64,
-    /// Who wrote those commits, if not only the PR author.
+    /// Who wrote those commits, if not only the PR author. Section PRs' rows are all the
+    /// author's, so only they show.
     #[diesel(sql_type = Array<Text>)]
     pub commit_authors: Vec<String>,
 }
@@ -786,7 +814,7 @@ pub async fn batch_prs(conn: &mut Conn, login: &str) -> Result<Vec<BatchPr>> {
         "SELECT pr_number, min(pr_created_at) AS created_at, min(pr_state) AS pr_state,
                 min(merged_by) AS merged_by, count(*) AS links,
                 array_agg(DISTINCT github_login ORDER BY github_login) AS commit_authors
-         FROM pr_submissions WHERE bulk AND lower(pr_author) = lower($1)
+         FROM pr_submissions WHERE bulk AND pr_state = 'MERGED' AND lower(pr_author) = lower($1)
          GROUP BY pr_number ORDER BY created_at DESC, pr_number DESC",
     )
     .bind::<Text, _>(login)
