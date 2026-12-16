@@ -9,10 +9,10 @@
 {% if let Some(e) = editorial %}
 <p class="section-pr"><span>Community PR <a href="{{ e.url }}" target="_blank" rel="noopener noreferrer"><b>#{{ e.number }}</b></a> by @{{ e.author }}, opened on GitHub</span></p>
 {% endif %}
-{% if section_pr.is_some() || (me.can_edit() && can_open_section) %}
+{% if section_pr.is_some() || (me.can_edit() && issue.is_some()) %}
 <p class="section-pr" id="section-pr">
   {% if let Some((pr, updated)) = section_pr %}<span>Section PR <a href="https://github.com/{{ crate::github::repo() }}/pull/{{ pr.pr_number }}" target="_blank" rel="noopener noreferrer"><b>#{{ pr.pr_number }}</b></a>{% if pr.state == crate::store::PrState::Closed %} <span class="muted">closed unmerged</span>{% else if pr.state == crate::store::PrState::Merged %} <span class="muted">merged</span>{% endif %} · opened by @{{ pr.opened_by }} · updated {{ updated }} by @{{ pr.updated_by }}</span>{% endif %}
-  {% if me.can_edit() && can_open_section && section_state != Some(crate::store::PrState::Merged) %}<a class="button small" href="/community/section-pr" title="See exactly what the PR will contain before anything is written">{% if section_state == Some(crate::store::PrState::Open) %}Preview update{% else %}Preview section PR{% endif %}</a>{% endif %}
+  {% if me.can_edit() && issue.is_some() && section_state != Some(crate::store::PrState::Merged) %}<a class="button small" href="/community/section-pr" title="See exactly what the PR will contain before anything is written">{% if section_state == Some(crate::store::PrState::Open) %}Preview update{% else %}Preview section PR{% endif %}</a>{% endif %}
 </p>
 {% if let Some(e) = editorial %}<p class="notice">Voting is closed while community PR #{{ e.number }} is open. Closing it on GitHub without merging reopens voting.</p>
 {% else if voting_locked %}{% if let Some((pr, _)) = section_pr %}<p class="notice">Voting is closed while section PR #{{ pr.pr_number }} is {% if pr.state == crate::store::PrState::Merged %}merged{% else %}open. Closing it on GitHub without merging reopens voting{% endif %}.</p>{% endif %}{% endif %}

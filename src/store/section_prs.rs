@@ -17,9 +17,7 @@ use crate::schema::section_prs;
 pub struct SectionPr {
     #[diesel(sql_type = Int4)]
     pub pr_number: i32,
-    #[diesel(sql_type = Text)]
-    pub branch: String,
-    /// The commit last pushed from here; anything else on the branch isn't ours to overwrite.
+    /// The commit last pushed to the PR's branch.
     #[diesel(sql_type = Text)]
     pub head_sha: String,
     #[diesel(sql_type = Text)]
@@ -43,7 +41,7 @@ impl SectionPr {
 
 pub async fn section_pr(conn: &mut Conn, issue_id: i32) -> Result<Option<SectionPr>> {
     Ok(diesel::sql_query(
-        "SELECT s.pr_number, s.branch, s.head_sha, o.github_login AS opened_by, u.github_login AS updated_by,
+        "SELECT s.pr_number, s.head_sha, o.github_login AS opened_by, u.github_login AS updated_by,
                 s.opened_at, s.updated_at, s.state
          FROM section_prs s
          JOIN users o ON o.id = s.opened_by
@@ -133,6 +131,7 @@ pub async fn first_proposals(
 pub struct NewSectionPr<'a> {
     pub issue_id: i32,
     pub pr_number: i32,
+    /// Kept for the record; nothing reads it back.
     pub branch: &'a str,
     pub editor_id: i32,
     pub head_sha: &'a str,
@@ -171,18 +170,67 @@ pub async fn record_section_pr(
         )
         .execute(conn)
         .await?;
-        let mut approved = 0;
-        for (ratings, col, targets, ids) in [
-            ("ratings", "item_id", "items", items),
-            ("pr_link_ratings", "pr_link_id", "pr_links", pr_links),
-        ] {
-            approved += diesel::sql_query(approve(ratings, col, targets))
-                .bind::<Array<Int4>, _>(ids)
-                .bind::<Int4, _>(pr.editor_id)
-                .execute(conn)
-                .await?;
-        }
-        Ok(approved)
+        approve_links(conn, pr.editor_id, items, pr_links).await
+    })
+    .await
+}
+
+/// Approves the exported `items` and open-PR `pr_links` nobody approved yet as the editor.
+/// Returns how many it approved.
+pub async fn approve_links(
+    conn: &mut Conn,
+    editor_id: i32,
+    items: &[i32],
+    pr_links: &[i32],
+) -> Result<usize> {
+    let mut approved = 0;
+    for (ratings, col, targets, ids) in [
+        ("ratings", "item_id", "items", items),
+        ("pr_link_ratings", "pr_link_id", "pr_links", pr_links),
+    ] {
+        approved += diesel::sql_query(approve(ratings, col, targets))
+            .bind::<Array<Int4>, _>(ids)
+            .bind::<Int4, _>(editor_id)
+            .execute(conn)
+            .await?;
+    }
+    Ok(approved)
+}
+
+/// Records a section PR that an editor opened on GitHub from the branch twix pushed to their
+/// fork, `owner`'s. Its links were approved at the push. False if it was already recorded,
+/// there's no such issue or editor, or another section PR for the issue is still open.
+pub async fn adopt_fork_section_pr(
+    conn: &mut Conn,
+    pr_number: i32,
+    branch: &str,
+    head_sha: &str,
+    owner: &str,
+    issue_number: i32,
+) -> Result<bool> {
+    conn.transaction::<_, anyhow::Error, _>(async |conn| {
+        let added = diesel::sql_query(
+            "INSERT INTO section_prs (issue_id, pr_number, branch, opened_by, updated_by, head_sha)
+             SELECT i.id, $1, $2, u.id, u.id, $3 FROM issues i, users u
+             WHERE i.number = $4 AND lower(u.github_login) = lower($5)
+               AND NOT EXISTS (SELECT 1 FROM section_prs s
+                               WHERE s.issue_id = i.id AND s.state = 'OPEN' AND s.pr_number <> $1)
+             ON CONFLICT (pr_number) DO NOTHING",
+        )
+        .bind::<Int4, _>(pr_number)
+        .bind::<Text, _>(branch)
+        .bind::<Text, _>(head_sha)
+        .bind::<Int4, _>(issue_number)
+        .bind::<Text, _>(owner)
+        .execute(conn)
+        .await?;
+        diesel::delete(
+            crate::schema::pr_submissions::table
+                .filter(crate::schema::pr_submissions::pr_number.eq(pr_number)),
+        )
+        .execute(conn)
+        .await?;
+        Ok(added > 0)
     })
     .await
 }
