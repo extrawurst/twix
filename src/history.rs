@@ -1,6 +1,7 @@
 //! Recovers who submitted which link from rust-lang/this-week-in-rust PRs. Git supplies the lines
 //! each commit added (no API cost); GraphQL supplies PR state, commit authors and the closing
-//! comment. Runs with the requesting admin's GitHub token, held in memory for this job only.
+//! comment. Runs with the requesting admin's GitHub token, held in memory for this job only,
+//! or with the server's read-only token after a section PR merged.
 
 use std::{collections::HashSet, path::Path, sync::PoisonError, time::Duration};
 
@@ -18,13 +19,59 @@ use crate::{
 };
 
 const SINCE_KEY: &str = "pr_scan_since";
+/// When a section PR last merged: a scan is due until one that started later succeeds.
+const DUE_KEY: &str = "pr_scan_due";
+/// When the server last started a due scan: a failing one is retried hourly, not every sync.
+const TRIED_KEY: &str = "pr_scan_due_tried";
 
-pub fn spawn(state: AppState, token: String, by: &str) {
-    tracing::info!(%by, "PR scan started");
+/// `token` is the admin's; None uses the server token (`Auth::Public`).
+/// False if a scan was already running.
+pub fn spawn(state: AppState, token: Option<String>, by: &str) -> bool {
     let status = state.pr_scan.clone();
-    job::spawn(&status, "PR scan", async move {
-        run(&state, &token, false).await
+    let started = job::spawn(&status, "PR scan", async move {
+        let auth = token.as_deref().map_or(Auth::Public, Auth::User);
+        run(&state, auth, false).await
     });
+    if started {
+        tracing::info!(%by, "PR scan started");
+    }
+    started
+}
+
+/// Marks a scan as due: a section PR merged, and its links get their approver from the scan.
+pub async fn mark_due(conn: &mut store::Conn) -> Result<()> {
+    store::app_state_set(conn, DUE_KEY, &Utc::now().to_rfc3339()).await
+}
+
+/// Whether to start a scan now: a section PR merged after the last successful scan started, and
+/// the last try was before that merge or over an hour ago. Never before an admin's first scan:
+/// that one reads every PR, which isn't for the server token.
+pub async fn scan_due(conn: &mut store::Conn) -> Result<bool> {
+    let due = store::app_state_get(conn, DUE_KEY).await?;
+    let since = store::app_state_get(conn, SINCE_KEY).await?;
+    let tried = store::app_state_get(conn, TRIED_KEY).await?;
+    Ok(is_due(
+        due.as_deref(),
+        since.as_deref(),
+        tried.as_deref(),
+        Utc::now(),
+    ))
+}
+
+/// Records that a due scan was started.
+pub async fn mark_tried(conn: &mut store::Conn) -> Result<()> {
+    store::app_state_set(conn, TRIED_KEY, &Utc::now().to_rfc3339()).await
+}
+
+fn is_due(due: Option<&str>, since: Option<&str>, tried: Option<&str>, now: DateTime<Utc>) -> bool {
+    let at = |s: &str| DateTime::parse_from_rfc3339(s).ok();
+    let (Some(due), Some(since)) = (due.and_then(at), since.and_then(at)) else {
+        return false;
+    };
+    since <= due
+        && tried
+            .and_then(at)
+            .is_none_or(|t| t < due || now - t.with_timezone(&Utc) > chrono::Duration::hours(1))
 }
 
 fn progress(state: &AppState, message: String) {
@@ -36,7 +83,7 @@ fn progress(state: &AppState, message: String) {
 }
 
 /// `full` rescans every PR and replaces all rows, dropping ones current rules no longer produce.
-pub async fn run(state: &AppState, token: &str, full: bool) -> Result<String> {
+pub async fn run(state: &AppState, auth: Auth<'_>, full: bool) -> Result<String> {
     let started = Utc::now();
     let since = if full {
         None
@@ -49,11 +96,10 @@ pub async fn run(state: &AppState, token: &str, full: bool) -> Result<String> {
     };
 
     progress(state, "Reading PRs from GitHub…".into());
-    let mut prs = fetch_prs(state, token, since).await?;
-    // Section PRs carry the editors' finished section, not suggestions.
-    let section = store::section_pr_numbers(&mut *state.pool.get().await?).await?;
-    prs.retain(|p| !section.contains(&p.number));
+    let prs = fetch_prs(state, auth, since).await?;
     if prs.is_empty() {
+        let mut conn = state.pool.get().await?;
+        store::app_state_set(&mut conn, SINCE_KEY, &started.to_rfc3339()).await?;
         return Ok("No PRs changed since the last scan.".into());
     }
 
@@ -91,7 +137,16 @@ async fn scan(state: &AppState, dir: &Path, prs: &[Pr]) -> Result<Vec<store::New
     let mut oids: Vec<&str> = Vec::new();
     let mut seen = HashSet::new();
     for pr in prs {
-        for c in &pr.commits.nodes {
+        if let Some(total) = pr.commits.total_count
+            && total > 120
+        {
+            tracing::warn!(
+                pr = pr.number,
+                total,
+                "PR has over 120 commits: middle ones not read"
+            );
+        }
+        for c in pr.commits() {
             if seen.insert(c.commit.oid.as_str()) {
                 oids.push(&c.commit.oid);
             }
@@ -112,25 +167,18 @@ async fn scan(state: &AppState, dir: &Path, prs: &[Pr]) -> Result<Vec<store::New
         let reason = (pr.state == PrState::Closed)
             .then(|| closing_reason(pr))
             .flatten();
-        for c in &pr.commits.nodes {
+        for c in pr.commits() {
             let Some((lines, bulk)) = added.get(&c.commit.oid) else {
                 continue;
             };
-            // Merged batch PRs by editors carry contributors' commits, so the commit author gets
-            // the credit; elsewhere anyone can forge a commit author, so the PR author does.
             let commit_author = c
                 .commit
                 .author
                 .as_ref()
                 .and_then(|a| a.user.as_ref())
                 .map(|u| u.login.as_str());
-            let login = if pr.state == PrState::Merged {
-                commit_author.or(pr_author)
-            } else {
-                pr_author
-            }
-            .unwrap_or("ghost")
-            .to_lowercase();
+            // Section PRs' rows are reworked when stored: store::compile_section_rows.
+            let login = credited(pr.state, pr_author, commit_author);
             for l in lines {
                 let Some(link) = links::parse(&l.url) else {
                     continue;
@@ -170,6 +218,19 @@ pub(crate) async fn community_sections(state: &AppState) -> Result<HashSet<Strin
         .collect();
     set.extend(twir::SECTIONS.iter().map(ToString::to_string));
     Ok(set)
+}
+
+/// Who a commit's links are credited to. Merged batch PRs by editors carry contributors'
+/// commits, so the commit author gets the credit; elsewhere anyone can forge a commit author, so
+/// the PR author does.
+fn credited(state: PrState, pr_author: Option<&str>, commit_author: Option<&str>) -> String {
+    if state == PrState::Merged {
+        commit_author.or(pr_author)
+    } else {
+        pr_author
+    }
+    .unwrap_or("ghost")
+    .to_lowercase()
 }
 
 /// Last comment by someone other than the PR's author or a bot: usually the editor's reason.
@@ -223,7 +284,8 @@ const QUERY: &str = r"query($owner: String!, $name: String!, $cursor: String, $f
         number state createdAt updatedAt
         author { login }
         mergedBy { login }
-        commits(first: 60) { nodes { commit { oid author { user { login } } } } }
+        commits(first: 60) { totalCount nodes { commit { oid author { user { login } } } } }
+        tail: commits(last: 60) { nodes { commit { oid author { user { login } } } } }
         comments(last: 3) { nodes { author { login } body } }
       }
     }
@@ -270,7 +332,27 @@ struct Pr {
     author: Option<Login>,
     merged_by: Option<Login>,
     commits: Nodes<CommitNode>,
+    /// The last commits too: a section PR's editor commit comes after up to one per link.
+    tail: Nodes<CommitNode>,
     comments: Nodes<Comment>,
+}
+
+impl Pr {
+    /// Its first and last 60 commits, in order, each once.
+    fn commits(&self) -> impl Iterator<Item = &CommitNode> {
+        let head: HashSet<&str> = self
+            .commits
+            .nodes
+            .iter()
+            .map(|c| c.commit.oid.as_str())
+            .collect();
+        self.commits.nodes.iter().chain(
+            self.tail
+                .nodes
+                .iter()
+                .filter(move |c| !head.contains(c.commit.oid.as_str())),
+        )
+    }
 }
 #[derive(Deserialize)]
 struct Login {
@@ -279,6 +361,8 @@ struct Login {
 #[derive(Deserialize)]
 struct Nodes<T> {
     nodes: Vec<T>,
+    #[serde(rename = "totalCount", default)]
+    total_count: Option<usize>,
 }
 #[derive(Deserialize)]
 struct CommitNode {
@@ -300,7 +384,11 @@ struct Comment {
 }
 
 /// PRs updated since `since` (all when None), newest first.
-async fn fetch_prs(state: &AppState, token: &str, since: Option<DateTime<Utc>>) -> Result<Vec<Pr>> {
+async fn fetch_prs(
+    state: &AppState,
+    auth: Auth<'_>,
+    since: Option<DateTime<Utc>>,
+) -> Result<Vec<Pr>> {
     // GitHub times out on pages heavy with commits, unpredictably: shrink on failure, regrow.
     let (min, max) = (5, 50);
     let mut first = 25;
@@ -309,7 +397,7 @@ async fn fetch_prs(state: &AppState, token: &str, since: Option<DateTime<Utc>>) 
     let mut prs = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let Some(page) = graphql_page(state, token, cursor.as_deref(), first).await? else {
+        let Some(page) = graphql_page(state, auth, cursor.as_deref(), first).await? else {
             failures += 1;
             if failures > 8 {
                 bail!("GitHub keeps timing out; try again later");
@@ -342,7 +430,7 @@ async fn fetch_prs(state: &AppState, token: &str, since: Option<DateTime<Utc>>) 
 /// None when GitHub failed transiently (timeouts, 5xx).
 async fn graphql_page(
     state: &AppState,
-    token: &str,
+    auth: Auth<'_>,
     cursor: Option<&str>,
     first: u32,
 ) -> Result<Option<PrPage>> {
@@ -350,7 +438,7 @@ async fn graphql_page(
         "owner": github::owner(), "name": github::name(), "cursor": cursor, "first": first
     } });
     let url = format!("{}/graphql", github::API);
-    let res = match github::request(&state.http, reqwest::Method::POST, &url, Auth::User(token))
+    let res = match github::request(&state.http, reqwest::Method::POST, &url, auth)
         .timeout(Duration::from_secs(30))
         .json(&body)
         .send()
@@ -367,7 +455,7 @@ async fn graphql_page(
         return Ok(None);
     }
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        bail!("GitHub rejected the sign-in token; start the scan again");
+        bail!("GitHub rejected the token; start the scan again");
     }
     let gql: Gql = res.error_for_status()?.json().await?;
     if let Some(errors) = gql.errors {
@@ -392,7 +480,64 @@ async fn graphql_page(
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::{Pr, PrState, credited, is_due, truncate};
+
+    #[test]
+    fn a_prs_first_and_last_commits_come_once_each_in_order() {
+        let commits = |oids: &[&str]| {
+            let nodes: Vec<_> = oids
+                .iter()
+                .map(|o| serde_json::json!({ "commit": { "oid": o, "author": null } }))
+                .collect();
+            serde_json::json!({ "nodes": nodes })
+        };
+        let pr: Pr = serde_json::from_value(serde_json::json!({
+            "number": 1, "state": "MERGED",
+            "createdAt": "2026-12-16T00:00:00Z", "updatedAt": "2026-12-16T00:00:00Z",
+            "author": null, "mergedBy": null,
+            "commits": commits(&["a", "b", "c"]),
+            "tail": commits(&["c", "d"]),
+            "comments": { "nodes": [] }
+        }))
+        .unwrap();
+        let oids: Vec<&str> = pr.commits().map(|c| c.commit.oid.as_str()).collect();
+        assert_eq!(oids, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_scan_is_due_until_one_starts_after_the_merge() {
+        let (early, late) = ("2026-12-16T10:00:00Z", "2026-12-16T11:00:00Z");
+        let now = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let at = now("2026-12-16T11:30:00Z");
+        assert!(!is_due(None, Some(early), None, at));
+        assert!(!is_due(Some(early), None, None, at));
+        assert!(is_due(Some(late), Some(early), None, at));
+        assert!(!is_due(Some(early), Some(late), None, at));
+        // A failed try waits an hour, unless another merge came in since.
+        let tried = "2026-12-16T11:10:00Z";
+        assert!(!is_due(Some(late), Some(early), Some(tried), at));
+        assert!(is_due(
+            Some(late),
+            Some(early),
+            Some(tried),
+            now("2026-12-16T12:11:00Z")
+        ));
+        assert!(is_due(
+            Some("2026-12-16T11:20:00Z"),
+            Some(early),
+            Some(tried),
+            at
+        ));
+    }
+
+    #[test]
+    fn merged_prs_credit_commit_authors_others_the_pr_author() {
+        let m = PrState::Merged;
+        assert_eq!(credited(m, Some("Ed"), Some("Alice")), "alice");
+        assert_eq!(credited(m, Some("Ed"), None), "ed");
+        assert_eq!(credited(PrState::Closed, Some("Bob"), Some("Alice")), "bob");
+        assert_eq!(credited(PrState::Open, None, None), "ghost");
+    }
 
     #[test]
     fn truncates_on_char_boundaries() {

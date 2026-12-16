@@ -137,6 +137,10 @@ pub async fn sync(state: &AppState) -> Result<String> {
     let Ok(mut cache) = state.open_prs.cache.try_lock() else {
         return Ok("A sync is already running.".into());
     };
+    // Before the early returns below: a due scan mustn't wait for the open PRs to change.
+    if let Err(e) = scan_if_due(state).await {
+        tracing::warn!(error = ?e, "due PR scan check failed");
+    }
     // A published issue or a new draft switches the draft page; failures mustn't block the PRs.
     let imported = match import::import_if_draft_changed(state).await {
         Ok(Some(summary)) => {
@@ -223,8 +227,17 @@ pub async fn sync(state: &AppState) -> Result<String> {
     let open: HashSet<i32> = prs.iter().map(|p| p.number).collect();
     let left = record_left(state, &mut conn, &open).await?;
     failed += left.failed;
-    failed += sync_section_states(state, &mut conn, &open).await?;
+    let (section_failed, section_merged) = sync_section_states(state, &mut conn, &open).await?;
+    failed += section_failed;
     drop(conn);
+    if section_merged {
+        if github::token().is_none() {
+            tracing::warn!("section PR merged but no usable GITHUB_TOKEN: run the PR scan");
+        }
+        if let Err(e) = scan_if_due(state).await {
+            tracing::warn!(error = ?e, "due PR scan check failed");
+        }
+    }
 
     // A merge put the links in the repo's draft: import them so their votes can move over.
     if left.merged > 0 && !imported {
@@ -319,13 +332,14 @@ async fn adopt_fork_section_prs(
 }
 
 /// Keeps `section_prs.state` in step with GitHub, so voting reopens when a section PR is
-/// closed unmerged (and locks again if it's reopened). Returns how many lookups failed.
+/// closed unmerged (and locks again if it's reopened). Returns how many lookups failed, and
+/// whether a section PR merged.
 async fn sync_section_states(
     state: &AppState,
     conn: &mut store::Conn,
     open: &HashSet<i32>,
-) -> Result<usize> {
-    let mut failed = 0;
+) -> Result<(usize, bool)> {
+    let (mut failed, mut merged) = (0, false);
     for (number, stored) in store::unmerged_section_prs(conn).await? {
         let now = if open.contains(&number) {
             PrState::Open
@@ -352,10 +366,28 @@ async fn sync_section_states(
         };
         if now != stored {
             tracing::info!(pr = number, state = %now, "section PR state changed");
+            // Marked first: once stored as merged, the PR isn't looked at again.
+            if now == PrState::Merged {
+                history::mark_due(conn).await?;
+                merged = true;
+            }
             store::set_section_pr_state(conn, number, now).await?;
         }
     }
-    Ok(failed)
+    Ok((failed, merged))
+}
+
+/// The PR history credits a merged section PR's links to its author: scans with the server token
+/// until one that started after the merge succeeds.
+async fn scan_if_due(state: &AppState) -> Result<()> {
+    let mut conn = state.pool.get().await?;
+    if github::token().is_some()
+        && history::scan_due(&mut conn).await?
+        && history::spawn(state.clone(), None, "open PR sync")
+    {
+        history::mark_tried(&mut conn).await?;
+    }
+    Ok(())
 }
 
 /// How the PRs that left the open list ended.

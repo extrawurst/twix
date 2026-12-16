@@ -14,15 +14,16 @@ pub struct Status {
 pub type SharedStatus = Arc<Mutex<Status>>;
 
 /// Runs `job` unless one is already running; its summary or error becomes the status line.
+/// False if it didn't start.
 pub fn spawn(
     status: &SharedStatus,
     name: &'static str,
     job: impl Future<Output = anyhow::Result<String>> + Send + 'static,
-) {
+) -> bool {
     {
         let mut s = status.lock().unwrap_or_else(PoisonError::into_inner);
         if s.running {
-            return;
+            return false;
         }
         *s = Status {
             running: true,
@@ -49,4 +50,5 @@ pub fn spawn(
             message: Some(message),
         };
     });
+    true
 }

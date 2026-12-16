@@ -24,7 +24,7 @@
 </section>
 
 <h2 class="section" id="history">Submission history from PRs</h2>
-<p class="muted small">Scans every pull request to the this-week-in-rust repo for who submitted which link, and which PRs got closed and why (the editor's last comment). Uses your GitHub sign-in, which is only kept in memory for this run. Later runs only look at PRs changed since the last one.</p>
+<p class="muted small">Scans every pull request to the this-week-in-rust repo for who submitted which link, and which PRs got closed and why (the editor's last comment). Uses your GitHub sign-in, which is only kept in memory for this run. Later runs only look at PRs changed since the last one. After a section PR merges it also runs on its own, with the server token.</p>
 <section class="card">
   <form method="post" action="/admin/pr-scan">
     <button type="submit" class="button small" {% if scan.running %}disabled{% endif %}>

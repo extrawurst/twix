@@ -8,7 +8,7 @@
 <div class="page-head">
   <h1>@{{ login }} <span class="sub">batch PRs credited to them</span></h1>
 </div>
-<p class="muted small">PRs @{{ login }} opened with a commit adding more than 5 links. Their links count as editor-added, not as suggestions. <a href="/community/contributors/{{ login }}">Their links and approvals</a></p>
+<p class="muted small">Merged PRs @{{ login }} opened with a commit adding more than 5 links, or as a section PR from twix. Their links count as editor-added, not as suggestions. <a href="/community/contributors/{{ login }}">Their links and approvals</a></p>
 {% if prs.is_empty() %}
 <section class="card"><p class="muted">No batch PRs.</p></section>
 {% else %}

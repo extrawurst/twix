@@ -468,7 +468,7 @@ pub async fn finish(
                         }
                         .await;
                         Some(match added {
-                            Ok(Some(n)) => ToDraft::Added(n),
+                            Ok(Some(l)) => ToDraft::Added(l.added, l.elsewhere),
                             Ok(None) => ToDraft::NoDraft,
                             Err(e) => {
                                 tracing::error!(error = ?e, pr = number, "accepted PR's links not added");
@@ -567,10 +567,14 @@ pub async fn finish(
 /// What closing as accepted did with the PR's links.
 #[derive(Clone, Copy)]
 enum ToDraft {
-    /// New items; links already in the draft aren't counted.
-    Added(usize),
+    /// New items, and links already in another issue; links already in the draft aren't counted.
+    Added(usize, usize),
     NoDraft,
     Failed,
+}
+
+fn links_were(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "link was" } else { "links were" })
 }
 
 /// `to_draft` is None unless the PR was closed as accepted.
@@ -581,13 +585,20 @@ fn closed_message(number: i32, kind: Kind, to_draft: Option<ToDraft>) -> String 
     );
     match to_draft {
         None => closed,
-        Some(ToDraft::Added(n)) => format!(
-            "{closed} Added {n} new link{} to the draft, with their votes.",
-            if n == 1 { "" } else { "s" }
-        ),
+        Some(ToDraft::Added(0, elsewhere)) if elsewhere > 0 => {
+            format!("{closed} {} already in an issue.", links_were(elsewhere))
+        }
+        Some(ToDraft::Added(n, elsewhere)) => {
+            let s = if n == 1 { "" } else { "s" };
+            let mut msg = format!("{closed} Added {n} new link{s} to the draft, with their votes.");
+            if elsewhere > 0 {
+                msg += &format!(" {} already in an issue.", links_were(elsewhere));
+            }
+            msg
+        }
         Some(ToDraft::NoDraft) => format!(
-            "{closed} There's no draft issue yet, so its links weren't added: submit them once \
-             there is one."
+            "{closed} There's no draft issue yet, so its links weren't added: submit any that \
+             aren't in an issue yet once there is one."
         ),
         Some(ToDraft::Failed) => {
             format!("{closed} Adding its links to the draft failed, so submit them by hand.")
@@ -880,8 +891,12 @@ mod tests {
     #[test]
     fn accepted_close_says_where_the_links_went() {
         let msg = |to_draft| closed_message(42, Kind::Accepted, Some(to_draft));
-        assert!(msg(ToDraft::Added(2)).contains("Added 2 new links to the draft"));
-        assert!(msg(ToDraft::Added(1)).contains("Added 1 new link to the draft"));
+        assert!(msg(ToDraft::Added(2, 0)).contains("Added 2 new links to the draft"));
+        assert!(msg(ToDraft::Added(1, 0)).contains("Added 1 new link to the draft"));
+        assert!(msg(ToDraft::Added(1, 2)).ends_with("2 links were already in an issue."));
+        let all_published = msg(ToDraft::Added(0, 1));
+        assert!(all_published.ends_with("1 link was already in an issue."));
+        assert!(!all_published.contains("Added"));
         assert!(msg(ToDraft::NoDraft).contains("no draft issue yet"));
         assert!(msg(ToDraft::Failed).contains("by hand"));
         assert!(!closed_message(42, Kind::NotAccepted, None).contains("draft"));

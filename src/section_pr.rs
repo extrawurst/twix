@@ -131,7 +131,7 @@ impl Snapshot {
         twir::set_links(md, &export::lines(&entries))
     }
 
-    /// Exported links nobody approved yet: opening the PR approves them as the editor.
+    /// Exported links nobody approved yet: once the PR merges, its author approved them.
     pub fn unapproved(&self) -> impl Iterator<Item = &Link> {
         self.links.iter().filter(|l| !l.approved)
     }
@@ -428,9 +428,6 @@ impl Prepared {
                 text.push_str(&format!("\0{}\0{}\0{}", a.name, a.email, a.date));
             }
             text.push_str(&format!("\0{}\0{}", c.message, c.content));
-        }
-        for l in snap.unapproved() {
-            text.push_str(&format!("\0{:?}", l.source));
         }
         crate::assets::fnv1a(text.as_bytes())
     }
@@ -988,7 +985,7 @@ struct Preview {
     open_pr: Option<github::Pr>,
     diff: Vec<DiffLine>,
     commits: Vec<CommitView>,
-    approve: Vec<Link>,
+    unvoted: Vec<Link>,
 }
 
 impl Preview {
@@ -1100,7 +1097,7 @@ pub async fn preview(
                 adds: c.adds.clone(),
             })
             .collect(),
-        approve: snap.unapproved().cloned().collect(),
+        unvoted: snap.unapproved().cloned().collect(),
         open_pr: prepared.open_pr,
     });
     Ok(page(p))
@@ -1260,14 +1257,14 @@ pub async fn finish(
     Ok(done(editor, tone, message, link))
 }
 
-/// Saves the pushed head, then records the PR. Returns how many links it approved.
+/// Saves the pushed head, then records the PR. False if recording failed.
 async fn record(
     state: &AppState,
     snap: &Snapshot,
     editor_id: i32,
     login: &str,
     result: &Result<Opened, Refused>,
-) -> Option<usize> {
+) -> bool {
     // Before anything else can fail, so a retry may force-update the branch again.
     let pushed = match result {
         Ok(o) => Some(o.head_sha.as_str()),
@@ -1307,23 +1304,16 @@ async fn record(
         Ok(o) => o,
         Err(r) => {
             tracing::warn!(by = %login, refused = ?r, "section PR not written");
-            return None;
+            return false;
         }
     };
     tracing::info!(by = %login, pr = ?o.number, repo = snap.target.repo(), commits = o.commits, "section PR written");
-    let (mut items, mut pr_links) = (Vec::new(), Vec::new());
-    for l in snap.unapproved() {
-        match l.source {
-            Source::Item(id) => items.push(id),
-            Source::PrLink(id) => pr_links.push(id),
-        }
-    }
+    // No PR yet: the open-PR sync records it once the editor opened it on GitHub.
+    let Some(pr_number) = o.number else {
+        return true;
+    };
     let recorded = async {
         let mut conn = state.pool.get().await?;
-        let Some(pr_number) = o.number else {
-            // No PR yet: the open-PR sync records it once the editor opened it on GitHub.
-            return store::approve_links(&mut conn, editor_id, &items, &pr_links).await;
-        };
         let new = store::NewSectionPr {
             issue_id: snap.issue_id,
             pr_number,
@@ -1331,17 +1321,17 @@ async fn record(
             editor_id,
             head_sha: &o.head_sha,
         };
-        store::record_section_pr(&mut conn, &new, &items, &pr_links).await
+        store::record_section_pr(&mut conn, &new).await
     }
     .await;
     if let Err(e) = &recorded {
-        tracing::error!(error = ?e, pr = ?o.number, "section PR written but not recorded");
+        tracing::error!(error = ?e, pr = pr_number, "section PR written but not recorded");
     }
-    recorded.ok()
+    recorded.is_ok()
 }
 
 /// Tone and message after GitHub accepted the PR; `recorded` is what `record` returned.
-fn opened_message(o: &Opened, target: &Target, recorded: Option<usize>) -> (&'static str, String) {
+fn opened_message(o: &Opened, target: &Target, recorded: bool) -> (&'static str, String) {
     let n = o.commits;
     let commits = format!("{n} commit{}", if n == 1 { "" } else { "s" });
     let what = match o.number {
@@ -1353,21 +1343,16 @@ fn opened_message(o: &Opened, target: &Target, recorded: Option<usize>) -> (&'st
             target.repo()
         ),
     };
-    match recorded {
-        Some(n) => (
-            "ok",
-            format!(
-                "{what} You approved {n} link{} nobody had voted on.",
-                if n == 1 { "" } else { "s" }
-            ),
-        ),
-        None => (
+    if recorded {
+        ("ok", what)
+    } else {
+        (
             "warn",
             format!(
-                "{what} Recording it here failed, so its links weren't approved and the \
-                 draft page doesn't show it yet. Open the preview again to retry."
+                "{what} Recording it here failed, so the draft page doesn't show it yet and \
+                 voting stays open. Open the preview again to retry."
             ),
-        ),
+        )
     }
 }
 
@@ -2093,11 +2078,8 @@ Each submitted link should be of the form:
             pulls.query.as_deref(),
             Some(format!("head=ed:{BRANCH}&state=open").as_str())
         );
-        let (tone, msg) = opened_message(
-            &opened,
-            &Target::Fork("ed/this-week-in-rust".into()),
-            Some(1),
-        );
+        let (tone, msg) =
+            opened_message(&opened, &Target::Fork("ed/this-week-in-rust".into()), true);
         assert_eq!(tone, "ok");
         assert!(
             msg.starts_with("Pushed 3 commits to ed/this-week-in-rust."),
@@ -2307,7 +2289,7 @@ Each submitted link should be of the form:
                     message: "Add Alice's post".into(),
                     adds: Some("Alice's post".into()),
                 }],
-                approve: snap.unapproved().cloned().collect(),
+                unvoted: snap.unapproved().cloned().collect(),
             }),
         };
         let html = page.render().unwrap();
@@ -2320,10 +2302,7 @@ Each submitted link should be of the form:
             "{html}"
         );
         assert!(html.contains("Alice &#60;alice@example.com&#62;"), "{html}");
-        assert!(
-            html.contains("You'll approve 3 links nobody voted on"),
-            "{html}"
-        );
+        assert!(html.contains("3 links nobody voted on"), "{html}");
         assert!(
             html.contains(r#"name="fingerprint" value="0123456789abcdef""#),
             "{html}"
