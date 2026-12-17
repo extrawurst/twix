@@ -129,6 +129,7 @@ diesel::table! {
         merged_by -> Nullable<Text>,
         bulk -> Bool,
         commit_oid -> Nullable<Text>,
+        pr_merged_at -> Nullable<Timestamptz>,
     }
 }
 

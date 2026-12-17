@@ -40,6 +40,7 @@ pub struct NewPrSubmission {
     pub merged_by: Option<String>,
     pub bulk: bool,
     pub commit_oid: Option<String>,
+    pub pr_merged_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Atomically replaces the rows of the rescanned `prs` (all rows for `None`), so links a PR no

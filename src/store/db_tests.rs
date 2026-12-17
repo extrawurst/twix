@@ -217,6 +217,7 @@ fn submission(pr: i32, key: &str, oid: &str, day: u32) -> NewPrSubmission {
         merged_by: None,
         bulk: false,
         commit_oid: Some(oid.into()),
+        pr_merged_at: None,
     }
 }
 
@@ -1018,4 +1019,97 @@ async fn closing_as_accepted_after_publishing_keeps_the_voter_as_approver() {
         .await
         .unwrap();
     assert!(vote_approvers(conn, &[old_item]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_first_merge_names_the_approver() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+    let draft = upsert_issue(
+        conn,
+        "9999-12-29-zz-mrg.md",
+        None,
+        chrono::NaiveDate::from_ymd_opt(9999, 12, 29).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    let key = "zz-mrg.example/x";
+    insert_item(
+        conn,
+        &NewItem {
+            issue_id: draft,
+            url: format!("https://{key}"),
+            url_key: key.into(),
+            domain: "zz-mrg.example".into(),
+            title: "X".into(),
+            category: "Research".into(),
+            tags: String::new(),
+            author_github: None,
+            submitted_by: None,
+            source_key: Some(key.into()),
+        },
+    )
+    .await
+    .unwrap();
+    // Opened first but merged last: the other merger approved it first.
+    let merged = |pr: i32, opened: u32, merged_day: u32, by: &str| NewPrSubmission {
+        pr_state: PrState::Merged,
+        merged_by: Some(by.into()),
+        pr_merged_at: Some(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, merged_day, 0, 0, 0)
+                .unwrap(),
+        ),
+        ..submission(pr, key, &format!("m{pr}"), opened)
+    };
+    replace_pr_submissions(
+        conn,
+        Some(&[999_960, 999_961]),
+        &[
+            merged(999_960, 1, 6, "zz-mrg-late"),
+            merged(999_961, 2, 3, "zz-mrg-early"),
+        ],
+    )
+    .await
+    .unwrap();
+    let rows = history(conn, HistoryBy::Domain("zz-mrg.example"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approver.as_deref(), Some("zz-mrg-early"));
+
+    // A contributor's bulk PR carried by an editor's PR: GitHub marks it merged, with no merger,
+    // in the same second. The editor PR's author approved it, not the contributor.
+    let at = |h| Some(chrono::Utc.with_ymd_and_hms(2026, 12, 3, h, 0, 0).unwrap());
+    replace_pr_submissions(
+        conn,
+        Some(&[999_960, 999_961]),
+        &[
+            NewPrSubmission {
+                github_login: "zz-mrg-contrib".into(),
+                pr_author: "zz-mrg-contrib".into(),
+                pr_state: PrState::Merged,
+                bulk: true,
+                pr_merged_at: at(1),
+                ..submission(999_960, key, "c1", 1)
+            },
+            NewPrSubmission {
+                github_login: "zz-mrg-contrib".into(),
+                pr_author: "zz-mrg-editor".into(),
+                pr_state: PrState::Merged,
+                merged_by: Some("zz-mrg-merger".into()),
+                pr_merged_at: at(1),
+                ..submission(999_961, key, "c1", 2)
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let carried = history(conn, HistoryBy::Domain("zz-mrg.example"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(carried[0].approver.as_deref(), Some("zz-mrg-editor"));
 }

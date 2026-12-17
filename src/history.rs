@@ -232,6 +232,7 @@ async fn scan(state: &AppState, dir: &Path, prs: &[Pr]) -> Result<Vec<store::New
                     merged_by: merged_by.clone(),
                     bulk: *bulk,
                     commit_oid: Some(c.commit.oid.clone()),
+                    pr_merged_at: pr.merged_at,
                 });
             }
         }
@@ -319,7 +320,7 @@ const QUERY: &str = r"query($owner: String!, $name: String!, $cursor: String, $f
     pullRequests(first: $first, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number state createdAt updatedAt headRefName headRefOid
+        number state createdAt updatedAt mergedAt headRefName headRefOid
         author { login }
         mergedBy { login }
         commits(first: 60) { totalCount nodes { commit { oid author { user { login } } } } }
@@ -367,6 +368,7 @@ struct Pr {
     state: PrState,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    merged_at: Option<DateTime<Utc>>,
     author: Option<Login>,
     merged_by: Option<Login>,
     #[serde(default)]
