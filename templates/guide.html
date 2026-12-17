@@ -321,7 +321,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
         <li>Suggestions are <code>pr_submissions</code> rows that aren't <code>bulk</code> (a commit adding more than 5 links, or any commit of a PR in <code>section_prs</code>). In PRs someone merged they're credited to the commit author, so contributors still get credit when an editor's batch PR carries their commit. In open and closed PRs, and in PRs GitHub marked merged because a batch PR merged their commits (no merger), they're credited to the PR author: anyone can put someone else's name on a commit, and a closed PR shouldn't count against them.</li>
         <li>An editor's merged proposal doesn't count when someone else's merged PR had the same link first: that's tidying the draft. Editors here are everyone who merged a PR or added links in bulk. Two outside contributors whose merged PRs had the same link both get credit.</li>
         <li>Every row of a PR from <code>section_prs</code> is <code>bulk</code> and credited to the PR's author: they compiled the section. It only names the approver; contributors' suggestions come from their own PRs. This is applied whenever rows are saved or a section PR is recorded, whichever comes first.</li>
-        <li>The approver is the first ✓ voter on the link (in <code>ratings</code>). A ✓ on its line in a contributor PR (<code>pr_link_ratings</code>) counts too while it hasn't been copied to the link, if the voter has no vote on the link itself and it was cast after the issue before came out and at most a day after this one's date. Without votes, it's who merged the outside PR, or the author of the editor PR that carried the link, section PRs included.</li>
+        <li>The approver is the first ✓ voter on the link (in <code>ratings</code>). A ✓ on its line in a contributor PR (<code>pr_link_ratings</code>) counts too while it hasn't been copied to the link, if the voter has no vote on the link itself and it was cast after the issue before came out and at most a day after this one's date. Without votes, it comes from the PR that merged the link first: who merged it if it was an outside PR, or its author if it was an editor PR, section PRs included.</li>
         <li>A link counts as accepted when it's in a published issue and not <code>dropped</code>. It counts as not accepted when the PR was merged or closed and the link isn't in any issue, including the draft.</li>
         <li>Green at 99% accepted or more, orange below that.</li>
       </ul>
@@ -465,7 +465,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
           <ul>
             <li>Admins can start it with their GitHub sign-in, which is only kept in memory for that run. It also runs on its own, with the server's read-only token, when a section PR merges, and again on later syncs until one succeeds. Never before an admin's first scan, which reads every PR.</li>
             <li>Fetches every PR branch ever opened and reads which links each commit added (a PR's first and last 60 commits). The section commit twix pushed, or the head of a merged <code>community-updates-…</code> branch twix didn't record, is read against <code>main</code>, its first parent; other merge commits add nothing.</li>
-            <li>Stores who proposed what (and in which commit), how the PR ended, who merged it, and the last editor comment in <code>pr_submissions</code>.</li>
+            <li>Stores who proposed what (and in which commit), how the PR ended, who merged it and when, and the last editor comment in <code>pr_submissions</code>.</li>
             <li>A commit that adds more than 5 links is treated as an editor collecting links rather than a suggestion, and gets flagged <code>bulk</code>.</li>
           </ul>
         </section>
@@ -527,7 +527,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
   <text class="c" x="32" y="384">github_login</text>
   <text class="c" x="32" y="403">pr_number · pr_state</text>
   <text class="c" x="32" y="422">merged_by · reason</text>
-  <text class="c" x="32" y="441">bulk</text>
+  <text class="c" x="32" y="441">pr_merged_at · bulk</text>
 
   <rect class="tbl" x="260" y="320" width="220" height="112" rx="4"/>
   <text class="t" x="272" y="338">pr_links</text>

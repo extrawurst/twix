@@ -226,7 +226,12 @@ fn origin_laterals(key: &'static str) -> String {
                        WHERE s.url_key = {key} AND s.pr_state = 'MERGED'
                          -- PRs whose commits landed via another PR count as merged, with no merger.
                          AND (s.bulk OR s.github_login <> s.pr_author OR s.merged_by IS NOT NULL)
-                       ORDER BY s.pr_created_at, s.pr_number LIMIT 1) om ON true"
+                       -- The first merge names the approver; rows from before mergedAt was
+                       -- stored fall back to when their PR was opened. A PR carried by another
+                       -- one merges seconds after it, or in the same second.
+                       ORDER BY coalesce(s.pr_merged_at, s.pr_created_at), s.merged_by IS NULL,
+                                s.pr_number
+                       LIMIT 1) om ON true"
     )
 }
 
