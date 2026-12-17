@@ -28,16 +28,19 @@ earlier reply. The client follows no redirects (`github::write_client`). The tex
 Git objects, one branch and one PR that set the draft file's community section to the export. All
 writes are in one function, `open` in `src/section_pr.rs`:
 
-- blobs, trees and commits (`POST /git/trees`, `POST /git/commits`) that change only
-  `draft/{the draft file}`. Contributor commits keep their original author, date and message,
-  read from GitHub; the last commit is the editor's own;
+- one tree and one commit (`POST /git/trees`, `POST /git/commits`), the editor's own, that
+  change only `draft/{the draft file}`. Its parents are the default branch's head and the head
+  of each open contributor PR whose links are all in the section and whose diff only adds
+  those links to this draft file (as `tools/submerge` in the TWIR repo), so GitHub marks those
+  PRs merged once the section PR merges and nothing else they changed is lost. No commit is
+  written under anyone else's name;
 - the ref `refs/heads/community-updates-{issue number}`, created or force-updated. A force-update
   only happens while the branch head is still the commit twix pushed last (saved in `app_state`
   right after the push, and in `section_prs.head_sha`); otherwise nothing is written. No other
   ref is ever written, the default branch included (a test checks every write the run makes);
 - `POST /pulls` from that branch into the default branch, only if no PR from it is open.
 
-Until the GitHub App may write to the TWIR repo, the same commits and ref go to the editor's own
+Until the GitHub App may write to the TWIR repo, the same commit and ref go to the editor's own
 fork instead (`{login}/{repo name}`, `section_pr::Target`), and there is no `POST /pulls`: the
 editor opens the PR on GitHub from a prefilled link. The TWIR repo is then only read, with the
 server token. The open-PR sync records that PR as the section PR only if the fork's owner opened

@@ -474,7 +474,7 @@ async fn sync_pr(
     )
     .await?;
     let oids: Vec<&str> = oids.lines().collect();
-    let mut added = git::added_links(dir, &oids, sections).await?;
+    let mut added = git::added_links(dir, &oids, sections, false).await?;
     let author = pr.author().to_lowercase();
     let mut keys = HashSet::new();
     let mut rows = Vec::new();

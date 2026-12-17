@@ -91,12 +91,20 @@ pub(crate) struct AddedLink {
 /// Per commit: the links it added and whether it was a bulk commit.
 pub(crate) type Added = HashMap<String, (Vec<AddedLink>, bool)>;
 
-/// The links each commit added to an issue, and whether it was a bulk commit.
+/// The links each commit added to an issue, and whether it was a bulk commit. A merge commit
+/// shows nothing unless `first_parent`, which diffs it against its first parent: right for a
+/// section commit on top of main, wrong for a contributor merging main into their branch.
 pub(crate) async fn added_links(
     dir: &Path,
     oids: &[&str],
     sections: &HashSet<String>,
+    first_parent: bool,
 ) -> Result<Added> {
+    let merges = if first_parent {
+        "--diff-merges=first-parent"
+    } else {
+        "--diff-merges=off"
+    };
     let mut child = git_command(dir)
         .args([
             "-c",
@@ -105,6 +113,7 @@ pub(crate) async fn added_links(
             "--no-walk=unsorted",
             "--ignore-missing",
             "--stdin",
+            merges,
             "-p",
             "-U0",
             "--no-color",
@@ -240,6 +249,68 @@ impl CommitDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs git in `dir` with a fixed identity; its trimmed stdout.
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.dev", "-C"])
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_merge_commit_shows_its_links_only_against_its_first_parent() {
+        let dir = std::env::temp_dir().join(format!("twix-git-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("draft")).unwrap();
+        sh(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join(".git/info/attributes"), "*.md diff=twir\n").unwrap();
+        let file = dir.join("draft/x.md");
+        let head = "## Updates from Rust Community\n\n### Observations/Thoughts\n";
+        std::fs::write(&file, head).unwrap();
+        sh(&dir, &["add", "."]);
+        sh(&dir, &["commit", "-q", "-m", "base"]);
+        let main = sh(&dir, &["rev-parse", "HEAD"]);
+        sh(&dir, &["checkout", "-q", "-b", "contrib"]);
+        std::fs::write(&file, format!("{head}* [A](https://a.dev/)\n")).unwrap();
+        sh(&dir, &["commit", "-q", "-am", "add A"]);
+        let contrib = sh(&dir, &["rev-parse", "HEAD"]);
+        // The section commit: main and the contributor's head as parents, its own tree.
+        std::fs::write(
+            &file,
+            format!("{head}* [A](https://a.dev/)\n* [B](https://b.dev/)\n"),
+        )
+        .unwrap();
+        sh(&dir, &["add", "."]);
+        let tree = sh(&dir, &["write-tree"]);
+        let merge = sh(
+            &dir,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &main,
+                "-p",
+                &contrib,
+                "-m",
+                "section",
+            ],
+        );
+        let sections = ["observations/thoughts".to_string()].into();
+
+        let plain = added_links(&dir, &[&merge], &sections, false)
+            .await
+            .unwrap();
+        assert!(plain.get(&merge).is_none_or(|(l, _)| l.is_empty()));
+        let first = added_links(&dir, &[&merge], &sections, true).await.unwrap();
+        let urls: Vec<&str> = first[&merge].0.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(urls, ["https://a.dev/", "https://b.dev/"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// What `added_links` returns for this `git log` output.
     fn parse(log: &str) -> Added {

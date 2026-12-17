@@ -22,18 +22,14 @@
 </details>
 
 <details class="card fold">
-  <summary><h2>Commits <span class="count">{{ p.commits.len() }}</span></h2></summary>
-  <p class="muted small">Branch <code>{{ p.branch }}</code>, rebuilt from <code>{{ p.default_branch }}</code>{% if p.branch_exists %} and force-updated{% endif %}.
-    Links from contributors' PRs keep their original commit; the last commit is yours.</p>
-  <ol class="commits">
-    {% for c in p.commits %}
-    <li>
-      <b>{% if let Some(a) = c.author %}{{ a }}{% else %}you, @{{ me.github_login }}{% endif %}</b>{% if !c.date.is_empty() %} <span class="muted small">{{ c.date }}</span>{% endif %}
-      {% if let Some(t) = c.adds %}<span class="muted small">adds “{{ t }}”</span>{% endif %}
-      <pre class="message">{{ c.message }}</pre>
-    </li>
-    {% endfor %}
-  </ol>
+  <summary><h2>Commit <span class="count">merges {{ p.merged.len() }} PR{% if p.merged.len() != 1 %}s{% endif %}</span></h2></summary>
+  <p class="muted small">Branch <code>{{ p.branch }}</code> gets one commit by you on top of <code>{{ p.default_branch }}</code>{% if p.branch_exists %}, force-updated{% endif %}.
+    Like submerge, it merges in the contributor PRs that only add their links to this draft and whose links are all in the section, with their own commits, so GitHub marks them merged once the section PR merges.</p>
+  <pre class="message">{{ p.message }}</pre>
+  {% if !p.skipped.is_empty() %}
+  <p class="muted small">These open contributor PRs aren't merged in; close them by hand:</p>
+  <ul>{% for k in p.skipped %}<li><a href="https://github.com/{{ crate::github::repo() }}/pull/{{ k.number }}" target="_blank" rel="noopener noreferrer">#{{ k.number }}</a> <span class="muted small">{{ k.why }}</span></li>{% endfor %}</ul>
+  {% endif %}
 </details>
 
 {% if !p.unvoted.is_empty() %}
@@ -46,7 +42,7 @@
 
 <form method="post" action="/community/section-pr" class="card stack">
   <input type="hidden" name="fingerprint" value="{{ p.fingerprint }}">
-  <p><b>This writes the commits above as @{{ me.github_login }}, points <code>{{ p.branch }}</code>{% if let Some(f) = p.fork %} in <code>{{ f }}</code>{% endif %} at them and
+  <p><b>This writes the commit above as @{{ me.github_login }}, points <code>{{ p.branch }}</code>{% if let Some(f) = p.fork %} in <code>{{ f }}</code>{% endif %} at it and
   {% if let Some(pr) = p.open_pr %}updates PR #{{ pr.number }}{% else if p.fork.is_some() %}links you to GitHub to open the PR into <code>{{ p.default_branch }}</code>{% else %}opens a PR into <code>{{ p.default_branch }}</code>{% endif %}.</b>
   GitHub asks you to sign in again first; that sign-in is used for this one run only. If anything above
   changed in the meantime, nothing is written.</p>
