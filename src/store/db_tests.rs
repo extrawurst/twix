@@ -411,7 +411,7 @@ async fn section_prs_against_postgres() {
     };
     assert_eq!(submitters("zz-sec.example/unvoted"), ["zz-sec-contrib"]);
     assert_eq!(submitters("zz-sec.example/voted"), Vec::<String>::new());
-    // Stored rows of a section PR are its author's, so the replayed contributor isn't an editor.
+    // Stored rows of a section PR are its author's, so a merged-in contributor isn't an editor.
     assert_eq!(
         rows_of(conn, 999_991).await,
         [("zz-sec-editor".into(), true)]
@@ -513,16 +513,6 @@ async fn section_prs_against_postgres() {
         .map(|p| p.pr_number)
         .collect();
     assert_eq!(open, [999_994]);
-
-    // The first proposal across both tables, never the section PR's.
-    let first = first_proposals(conn, &["zz-sec.example/unvoted".into()])
-        .await
-        .unwrap();
-    let p = &first["zz-sec.example/unvoted"];
-    assert_eq!(
-        (p.pr_number, p.login.as_str(), p.commit_oid.as_deref()),
-        (999_994, "author-999994", Some("c1"))
-    );
 
     // Open PR links are exported unless denied; a draft item wins over a PR copy of its link.
     upsert_pr_links(

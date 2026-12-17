@@ -1,10 +1,11 @@
 //! Opens or updates the PR that sets the draft's community section to the export, as the
 //! editor. `open` only talks to GitHub, never the DB, so tests run it against a mock.
 //!
-//! The branch is rebuilt from the default branch every time: one commit per contributor link,
-//! with its original author, then one commit by the editor with the final section. Until the
-//! GitHub App may write to the TWIR repo, the branch goes to the editor's fork instead and the
-//! editor opens the PR on GitHub.
+//! The branch is rebuilt from the default branch every time as one commit by the editor with
+//! the final section. Like `tools/submerge` in the TWIR repo, that commit also has the open
+//! contributor PRs it takes links from as parents, so their own commits come along and GitHub
+//! marks them merged once the section PR merges. Until the GitHub App may write to the TWIR
+//! repo, the branch goes to the editor's fork instead and the editor opens the PR on GitHub.
 
 use std::collections::HashSet;
 
@@ -54,8 +55,14 @@ pub struct Link {
     pub url: String,
     /// Someone's ✓ already counts on it.
     pub approved: bool,
-    /// The first contributor PR that proposed it, if any.
-    pub proposal: Option<store::Proposal>,
+}
+
+/// An open contributor PR and the keys of all its links.
+#[derive(Debug, Clone)]
+pub struct ContributorPr {
+    pub number: i32,
+    pub login: String,
+    pub keys: Vec<String>,
 }
 
 impl Link {
@@ -86,6 +93,8 @@ pub struct Snapshot {
     pub open_section_pr: Option<i32>,
     /// The branch head last pushed there from here, if any.
     pub pushed_head: Option<String>,
+    /// Open contributor PRs, by number.
+    pub prs: Vec<ContributorPr>,
 }
 
 impl Snapshot {
@@ -99,8 +108,9 @@ impl Snapshot {
 
     fn body(&self) -> String {
         format!(
-            "Updates from Rust Community for issue {}.\n\nLinks that came in through pull \
-             requests keep their contributors' original commits.",
+            "Updates from Rust Community for issue {}.\n\nContributor PRs whose links are \
+             all in here are merged in with their own commits, so they close as merged with \
+             this one.",
             self.number
         )
     }
@@ -129,6 +139,15 @@ impl Snapshot {
     fn apply(&self, md: &str) -> Option<String> {
         let entries: Vec<_> = self.links.iter().map(Link::entry).collect();
         twir::set_links(md, &export::lines(&entries))
+    }
+
+    /// Keys of every exported link. A contributor PR can only be merged in if all its links are
+    /// among them; one with a denied or left-out link stays open, to be closed by hand.
+    fn exported_keys(&self) -> HashSet<&str> {
+        self.links
+            .iter()
+            .flat_map(|l| l.keys.iter().map(String::as_str))
+            .collect()
     }
 
     /// Exported links nobody approved yet: once the PR merges, its author approved them.
@@ -207,19 +226,19 @@ pub async fn load(
             draft.source_file
         )));
     };
-    let Collected {
-        mut links, known, ..
-    } = collect(conn, draft.id, editor_id).await?;
-    let all_keys: Vec<String> = links.iter().flat_map(|l| l.keys.clone()).collect();
-    let proposals = store::first_proposals(conn, &all_keys).await?;
-    for l in &mut links {
-        l.proposal = l
-            .keys
-            .iter()
-            .filter_map(|k| proposals.get(k))
-            .min_by_key(|p| (p.at, p.pr_number))
-            .cloned();
+    let Collected { links, known, .. } = collect(conn, draft.id, editor_id).await?;
+    let mut prs: Vec<ContributorPr> = Vec::new();
+    for l in store::open_pr_links(conn, editor_id).await? {
+        match prs.iter_mut().find(|p| p.number == l.pr_number) {
+            Some(p) => p.keys.push(l.url_key),
+            None => prs.push(ContributorPr {
+                number: l.pr_number,
+                login: l.pr_author,
+                keys: vec![l.url_key],
+            }),
+        }
     }
+    prs.sort_by_key(|p| p.number);
     let branch = branch_name(number);
     let recorded = store::section_pr(conn, draft.id).await?;
     // Saved right after a push; the recorded TWIR repo PR covers a save that failed.
@@ -240,6 +259,7 @@ pub async fn load(
         target,
         open_section_pr,
         pushed_head,
+        prs,
     }))
 }
 
@@ -301,7 +321,6 @@ pub async fn collect(
                 title: r.title.clone(),
                 url: r.url.clone(),
                 approved: r.accepted_by.is_some(),
-                proposal: None,
             });
         }
     }
@@ -317,7 +336,6 @@ pub async fn collect(
                 title: p.title.clone(),
                 url: p.url.clone(),
                 approved: p.accepted_by.is_some(),
-                proposal: None,
             });
         }
     }
@@ -330,52 +348,51 @@ pub async fn collect(
 
 // ---------- the plan ----------
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Author {
-    pub name: String,
-    pub email: String,
-    /// As GitHub reports it, e.g. "2026-12-10T08:00:00Z".
-    pub date: String,
-}
-
+/// An open contributor PR merged into the section commit, with its head as a parent.
 #[derive(Debug, Clone, PartialEq)]
-pub struct NewCommit {
-    /// The contributor's original author; None for the editor's own commit.
-    pub author: Option<Author>,
-    pub message: String,
-    /// The whole draft file after this commit.
-    pub content: String,
-    /// The title of the link it adds; None for the editor's commit.
-    pub adds: Option<String>,
+pub struct Merged {
+    pub number: i32,
+    pub login: String,
+    pub head: String,
 }
 
-/// Contributor links the default branch lacks, in order of first submission, and the final file.
-fn plan<'a>(base: &str, snap: &'a Snapshot) -> Result<(Vec<&'a Link>, String), Refused> {
+/// An open contributor PR that isn't merged in, and why: it's left to close by hand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skipped {
+    pub number: i32,
+    pub why: String,
+}
+
+/// The final file, once the default branch's draft has only links twix knows.
+fn plan(base: &str, snap: &Snapshot) -> Result<String, Refused> {
     let lines: Vec<&str> = base.split_inclusive('\n').collect();
     if twir::community_section(&lines).is_none() {
         return Err(Refused::NoSection);
     }
-    let mut in_file = HashSet::new();
-    let mut unknown = Vec::new();
-    for item in twir::parse(base).items {
-        match links::parse(&item.url) {
-            Some(l) if snap.known.contains(&l.key) => {
-                in_file.insert(l.key);
-            }
-            _ => unknown.push(item.url),
-        }
-    }
+    let unknown: Vec<String> = twir::parse(base)
+        .items
+        .into_iter()
+        .filter(|item| !links::parse(&item.url).is_some_and(|l| snap.known.contains(&l.key)))
+        .map(|item| item.url)
+        .collect();
     if !unknown.is_empty() {
         return Err(Refused::UnknownLinks(unknown));
     }
-    let final_content = snap.apply(base).ok_or(Refused::NoSection)?;
-    let mut replay: Vec<&Link> = snap
-        .links
-        .iter()
-        .filter(|l| l.proposal.is_some() && !l.keys.iter().any(|k| in_file.contains(k)))
-        .collect();
-    replay.sort_by_key(|l| l.proposal.as_ref().map(|p| (p.at, p.pr_number)));
-    Ok((replay, final_content))
+    snap.apply(base).ok_or(Refused::NoSection)
+}
+
+/// A PR's diff of the draft only adds list items with these links, and blank lines.
+fn only_adds_links(patch: &str, keys: &[String]) -> bool {
+    patch.lines().all(|line| match line.split_at_checked(1) {
+        Some(("+", added)) => {
+            added.trim().is_empty()
+                || twir::list_item(added.trim_start())
+                    .and_then(|(_, _, url)| links::parse(&url))
+                    .is_some_and(|l| keys.contains(&l.key))
+        }
+        Some(("-", removed)) => removed.trim().is_empty(),
+        _ => true,
+    })
 }
 
 fn mentions_twix(s: &str) -> bool {
@@ -407,7 +424,8 @@ pub struct Prepared {
     /// The draft file on the default branch.
     pub base: String,
     pub final_content: String,
-    pub commits: Vec<NewCommit>,
+    pub merged: Vec<Merged>,
+    pub skipped: Vec<Skipped>,
     pub branch_exists: bool,
     pub open_pr: Option<github::Pr>,
 }
@@ -423,17 +441,26 @@ impl Prepared {
             self.base,
             self.final_content
         );
-        for c in &self.commits {
-            if let Some(a) = &c.author {
-                text.push_str(&format!("\0{}\0{}\0{}", a.name, a.email, a.date));
-            }
-            text.push_str(&format!("\0{}\0{}", c.message, c.content));
+        for m in &self.merged {
+            text.push_str(&format!("\0{}\0{}", m.number, m.head));
         }
         crate::assets::fnv1a(text.as_bytes())
     }
+
+    /// The section commit's message: the PR title, then the contributor PRs it merges.
+    pub fn message(&self, snap: &Snapshot) -> String {
+        let mut message = snap.title();
+        if !self.merged.is_empty() {
+            message.push_str("\n\nMerges contributor PRs:");
+            for m in &self.merged {
+                message.push_str(&format!("\n- #{} ({})", m.number, m.login));
+            }
+        }
+        message
+    }
 }
 
-/// Reads the default branch's draft file and the commits to replay, and builds the commits.
+/// Reads the default branch's draft file and the contributor PRs to merge in.
 pub async fn prepare(
     http: &reqwest::Client,
     api: &str,
@@ -463,17 +490,21 @@ pub async fn prepare(
         content: String,
     }
     #[derive(Deserialize)]
-    struct Commit {
-        commit: CommitData,
+    struct Pull {
+        state: String,
+        head: Sha,
+        base: BaseRef,
     }
     #[derive(Deserialize)]
-    struct CommitData {
-        author: Author,
-        message: String,
+    struct BaseRef {
+        #[serde(rename = "ref")]
+        branch: String,
     }
     #[derive(Deserialize)]
-    struct User {
-        id: i64,
+    struct File {
+        filename: String,
+        /// Missing for binary or huge diffs.
+        patch: Option<String>,
     }
 
     let repo = format!("{api}/repos/{}", github::repo());
@@ -498,66 +529,70 @@ pub async fn prepare(
     let base = String::from_utf8(bytes)
         .map_err(|_| Refused::Lookup(format!("{} isn't UTF-8", snap.path())))?;
 
-    let (replay, final_content) = plan(&base, snap)?;
-    let mut commits = Vec::new();
-    let mut co_authors: Vec<String> = Vec::new();
-    let mut content = base.clone();
-    for link in replay {
-        let Some(p) = &link.proposal else { continue };
-        let original = match &p.commit_oid {
-            Some(oid) => {
-                github::get_optional::<Commit>(http, &format!("{repo}/commits/{oid}"), auth)
-                    .await
-                    .map_err(lookup)?
-                    .filter(|c| !mentions_twix(&c.commit.message))
-            }
-            None => None,
+    let final_content = plan(&base, snap)?;
+    // As submerge: only PRs that just add their links to this draft, since merging them in keeps
+    // nothing else they changed.
+    let (mut merged, mut skipped) = (Vec::new(), Vec::new());
+    let exported = snap.exported_keys();
+    for c in &snap.prs {
+        let skip = |why: &str| Skipped {
+            number: c.number,
+            why: why.into(),
         };
-        match original {
-            Some(c) => {
-                let line = export::line(&link.entry());
-                content =
-                    twir::insert_link(&content, &link.category, &line).ok_or(Refused::NoSection)?;
-                commits.push(NewCommit {
-                    author: Some(c.commit.author),
-                    message: c.commit.message,
-                    content: content.clone(),
-                    adds: Some(link.title.clone()),
-                });
-            }
-            // Unknown commit: credit the contributor in the editor's commit instead.
-            None if p.login != "ghost" => {
-                let url = format!("{api}/users/{}", p.login);
-                if let Some(user) = github::get_optional::<User>(http, &url, Auth::Public)
-                    .await
-                    .map_err(lookup)?
-                {
-                    let trailer = format!(
-                        "Co-authored-by: {0} <{1}+{0}@users.noreply.github.com>",
-                        p.login, user.id
-                    );
-                    if !co_authors.contains(&trailer) {
-                        co_authors.push(trailer);
-                    }
-                }
-            }
-            None => {}
+        if !c.keys.iter().all(|k| exported.contains(k.as_str())) {
+            skipped.push(skip("not all its links are in the section"));
+            continue;
+        }
+        // Its login goes into the commit message, which must never mention twix.
+        if mentions_twix(&c.login) {
+            skipped.push(skip("its author's login can't go in the commit message"));
+            continue;
+        }
+        // Gone (deleted fork, removed by GitHub): skip it rather than fail the whole section.
+        let Some(pull) =
+            github::get_optional::<Pull>(http, &format!("{repo}/pulls/{}", c.number), auth)
+                .await
+                .map_err(lookup)?
+        else {
+            skipped.push(skip("GitHub can't find it"));
+            continue;
+        };
+        let Some(files) = github::get_optional::<Vec<File>>(
+            http,
+            &format!("{repo}/pulls/{}/files?per_page=100", c.number),
+            auth,
+        )
+        .await
+        .map_err(lookup)?
+        else {
+            skipped.push(skip("GitHub can't find it"));
+            continue;
+        };
+        let why = if pull.state != "open" {
+            Some("it's no longer open".to_string())
+        } else if pull.base.branch != default_branch {
+            Some(format!("it doesn't target {default_branch}"))
+        } else if files.len() != 1 || files[0].filename != snap.path() {
+            Some(format!("it changes files other than {}", snap.path()))
+        } else if !files[0]
+            .patch
+            .as_deref()
+            .is_some_and(|p| only_adds_links(p, &c.keys))
+        {
+            Some("it changes more than its own links".to_string())
+        } else {
+            None
+        };
+        match why {
+            None => merged.push(Merged {
+                number: c.number,
+                login: c.login.clone(),
+                head: pull.head.sha,
+            }),
+            Some(why) => skipped.push(skip(&why)),
         }
     }
-    if content != final_content || !co_authors.is_empty() {
-        let mut message = snap.title();
-        if !co_authors.is_empty() {
-            message.push_str("\n\n");
-            message.push_str(&co_authors.join("\n"));
-        }
-        commits.push(NewCommit {
-            author: None,
-            message,
-            content: final_content.clone(),
-            adds: None,
-        });
-    }
-    if commits.is_empty() {
+    if final_content == base && merged.is_empty() {
         return Err(Refused::NothingToDo);
     }
 
@@ -613,7 +648,8 @@ pub async fn prepare(
         base_tree: branch.commit.commit.tree.sha,
         base,
         final_content,
-        commits,
+        merged,
+        skipped,
         branch_exists,
         open_pr,
     })
@@ -628,7 +664,8 @@ pub struct Opened {
     pub head_sha: String,
     pub new_pr: bool,
     pub new_branch: bool,
-    pub commits: usize,
+    /// Contributor PRs merged in.
+    pub merged: usize,
 }
 
 /// Why nothing (or, for `PrFailed`, only the branch) was written.
@@ -668,7 +705,7 @@ pub enum Refused {
 }
 
 /// Checks the app, the editor's push access and that nothing changed since the preview
-/// (`expected`). Then writes the commits, moves the section branch to them and opens the PR if
+/// (`expected`). Then writes the section commit, moves the section branch to it and opens the PR if
 /// none is open (in the TWIR repo only). The section branch is the only ref it ever writes.
 pub async fn open(
     http: &reqwest::Client,
@@ -722,10 +759,9 @@ pub async fn open(
     if p.fingerprint(snap) != expected {
         return Err(Refused::Changed);
     }
-    let texts = [branch.as_str(), &snap.title(), &snap.body()];
-    if texts
+    let message = p.message(snap);
+    if [branch.as_str(), &snap.title(), &snap.body(), &message]
         .into_iter()
-        .chain(p.commits.iter().map(|c| c.message.as_str()))
         .any(mentions_twix)
     {
         return Err(Refused::Unsafe(
@@ -735,23 +771,20 @@ pub async fn open(
 
     let repo = format!("{api}/repos/{}", snap.target.repo());
     let failed = Refused::Failed;
-    let (mut parent, mut tree) = (p.base_sha.clone(), p.base_tree.clone());
-    for c in &p.commits {
-        let body = json!({
-            "base_tree": tree,
-            "tree": [{ "path": snap.path(), "mode": "100644", "type": "blob", "content": c.content }],
-        });
-        tree = create(http, &format!("{repo}/git/trees"), token, &body)
-            .await
-            .map_err(failed)?;
-        let mut body = json!({ "message": c.message, "tree": tree, "parents": [parent] });
-        if let Some(a) = &c.author {
-            body["author"] = json!({ "name": a.name, "email": a.email, "date": a.date });
-        }
-        parent = create(http, &format!("{repo}/git/commits"), token, &body)
-            .await
-            .map_err(failed)?;
-    }
+    let body = json!({
+        "base_tree": p.base_tree,
+        "tree": [{ "path": snap.path(), "mode": "100644", "type": "blob", "content": p.final_content }],
+    });
+    let tree = create(http, &format!("{repo}/git/trees"), token, &body)
+        .await
+        .map_err(failed)?;
+    let parents: Vec<&str> = std::iter::once(p.base_sha.as_str())
+        .chain(p.merged.iter().map(|m| m.head.as_str()))
+        .collect();
+    let body = json!({ "message": message, "tree": tree, "parents": parents });
+    let parent = create(http, &format!("{repo}/git/commits"), token, &body)
+        .await
+        .map_err(failed)?;
 
     let (method, url, body) = if p.branch_exists {
         let url = format!("{repo}/git/refs/heads/{branch}");
@@ -774,7 +807,7 @@ pub async fn open(
                 head_sha: parent,
                 new_pr: false,
                 new_branch: !p.branch_exists,
-                commits: p.commits.len(),
+                merged: p.merged.len(),
             });
         }
         (None, Target::Upstream) => {
@@ -805,7 +838,7 @@ pub async fn open(
         head_sha: parent,
         new_pr,
         new_branch: !p.branch_exists,
-        commits: p.commits.len(),
+        merged: p.merged.len(),
     })
 }
 
@@ -967,14 +1000,6 @@ fn section_lines(md: &str) -> Vec<&str> {
     }
 }
 
-struct CommitView {
-    /// "Name <email>", or None for the editor's own commit.
-    author: Option<String>,
-    date: String,
-    message: String,
-    adds: Option<String>,
-}
-
 struct Preview {
     /// The editor's fork the branch goes to, when not the TWIR repo.
     fork: Option<String>,
@@ -984,7 +1009,9 @@ struct Preview {
     default_branch: String,
     open_pr: Option<github::Pr>,
     diff: Vec<DiffLine>,
-    commits: Vec<CommitView>,
+    message: String,
+    merged: Vec<Merged>,
+    skipped: Vec<Skipped>,
     unvoted: Vec<Link>,
 }
 
@@ -1084,19 +1111,9 @@ pub async fn preview(
             &section_lines(&prepared.base),
             &section_lines(&prepared.final_content),
         )),
-        commits: prepared
-            .commits
-            .iter()
-            .map(|c| CommitView {
-                author: c
-                    .author
-                    .as_ref()
-                    .map(|a| format!("{} <{}>", a.name, a.email)),
-                date: c.author.as_ref().map_or_default(|a| a.date.clone()),
-                message: c.message.clone(),
-                adds: c.adds.clone(),
-            })
-            .collect(),
+        message: prepared.message(&snap),
+        merged: prepared.merged.clone(),
+        skipped: prepared.skipped.clone(),
         unvoted: snap.unapproved().cloned().collect(),
         open_pr: prepared.open_pr,
     });
@@ -1307,7 +1324,7 @@ async fn record(
             return false;
         }
     };
-    tracing::info!(by = %login, pr = ?o.number, repo = snap.target.repo(), commits = o.commits, "section PR written");
+    tracing::info!(by = %login, pr = ?o.number, repo = snap.target.repo(), merged = o.merged, "section PR written");
     // No PR yet: the open-PR sync records it once the editor opened it on GitHub.
     let Some(pr_number) = o.number else {
         return true;
@@ -1332,13 +1349,19 @@ async fn record(
 
 /// Tone and message after GitHub accepted the PR; `recorded` is what `record` returned.
 fn opened_message(o: &Opened, target: &Target, recorded: bool) -> (&'static str, String) {
-    let n = o.commits;
-    let commits = format!("{n} commit{}", if n == 1 { "" } else { "s" });
+    let n = o.merged;
+    let merging = match n {
+        0 => String::new(),
+        _ => format!(
+            ", merging {n} contributor PR{}",
+            if n == 1 { "" } else { "s" }
+        ),
+    };
     let what = match o.number {
-        Some(pr) if o.new_pr => format!("Opened PR #{pr} with {commits}."),
-        Some(pr) => format!("Updated PR #{pr} with {commits}."),
+        Some(pr) if o.new_pr => format!("Opened PR #{pr}{merging}."),
+        Some(pr) => format!("Updated PR #{pr}{merging}."),
         None => format!(
-            "Pushed {commits} to {}. Open the PR on GitHub now to finish: the link below has it \
+            "Pushed the section commit to {}{merging}. Open the PR on GitHub now to finish: the link below has it \
              filled in. Votes made before you open it won't be in it; preview again for those.",
             target.repo()
         ),
@@ -1363,7 +1386,6 @@ mod tests {
         http::{Method, StatusCode},
         response::{IntoResponse, Response},
     };
-    use chrono::TimeZone;
     use serde_json::{Value, json};
 
     use super::*;
@@ -1374,7 +1396,6 @@ mod tests {
     const FILE: &str = "2026-12-16-this-week-in-rust.md";
     const HEAD: &str = "1111111111111111111111111111111111111111";
     const OID_ALICE: &str = "a11ce00000000000000000000000000000000000";
-    const OID_GONE: &str = "dead000000000000000000000000000000000000";
     const BRANCH: &str = "community-updates-682";
     const FORK: &str = "/repos/ed/this-week-in-rust";
 
@@ -1403,18 +1424,6 @@ Each submitted link should be of the form:
 * [not a community link](https://crates.io/crates/foo)
 ";
 
-    fn proposal(key: &str, login: &str, oid: Option<&str>, day: u32, pr: i32) -> store::Proposal {
-        store::Proposal {
-            url_key: key.into(),
-            login: login.into(),
-            commit_oid: oid.map(str::to_string),
-            pr_number: pr,
-            at: chrono::Utc
-                .with_ymd_and_hms(2026, 12, day, 8, 0, 0)
-                .unwrap(),
-        }
-    }
-
     fn link(id: i32, key: &str, cat: &str, title: &str, approved: bool) -> Link {
         Link {
             source: Source::Item(id),
@@ -1424,29 +1433,33 @@ Each submitted link should be of the form:
             title: title.into(),
             url: format!("https://{key}"),
             approved,
-            proposal: None,
         }
     }
 
-    /// Bob's link was proposed later than Alice's but listed first; Carol's commit is gone;
-    /// Dave's row predates commit recording; the editor submitted one link directly.
+    fn pr(number: i32, login: &str, keys: &[&str]) -> ContributorPr {
+        ContributorPr {
+            number,
+            login: login.into(),
+            keys: keys.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// Contributor PRs: Alice's can be merged in; Bob's touches a file outside draft/; Carol's
+    /// has a second, denied link; Dave's was closed meanwhile; Erin's targets another branch;
+    /// Fay's adds an event line too; twixfan's login can't go in a commit message.
+    /// The editor submitted one link directly.
     fn snapshot() -> Snapshot {
-        let mut bob = link(
+        let bob = link(
             2,
             "bob.example/post",
             "Observations/Thoughts",
             "Bob's post",
             true,
         );
-        bob.proposal = Some(proposal(&bob.keys[0], "bob", Some("b0b"), 11, 102));
-        let mut alice = link(3, "alice.example/post", "Research", "Alice's post", false);
-        alice.proposal = Some(proposal(&alice.keys[0], "alice", Some(OID_ALICE), 10, 101));
-        let mut carol = link(4, "carol.example/post", "Official", "Carol's post", false);
-        carol.proposal = Some(proposal(&carol.keys[0], "carol", Some(OID_GONE), 12, 103));
-        let mut dave = link(5, "dave.example/post", "Official", "Dave's post", true);
-        dave.proposal = Some(proposal(&dave.keys[0], "dave", None, 13, 104));
-        let mut merged = link(1, "merged.example/a", "Foundation", "Merged earlier", true);
-        merged.proposal = Some(proposal(&merged.keys[0], "erin", Some("e"), 1, 100));
+        let alice = link(3, "alice.example/post", "Research", "Alice's post", false);
+        let carol = link(4, "carol.example/post", "Official", "Carol's post", false);
+        let dave = link(5, "dave.example/post", "Official", "Dave's post", true);
+        let merged = link(1, "merged.example/a", "Foundation", "Merged earlier", true);
         let editor = link(
             6,
             "editor.example/new",
@@ -1466,6 +1479,17 @@ Each submitted link should be of the form:
             target: Target::Upstream,
             pushed_head: Some("old".into()),
             open_section_pr: None,
+            prs: vec![
+                pr(101, "alice", &["alice.example/post"]),
+                pr(102, "bob", &["bob.example/post"]),
+                pr(103, "carol", &["carol.example/post", "denied.example/x"]),
+                pr(104, "dave", &["dave.example/post"]),
+                pr(105, "erin", &["merged.example/a"]),
+                pr(106, "fay", &["editor.example/new"]),
+                pr(107, "twixfan", &["dave.example/post"]),
+                pr(108, "gina", &["dave.example/post"]),
+                pr(109, "hal", &["dave.example/post"]),
+            ],
         }
     }
 
@@ -1583,27 +1607,34 @@ Each submitted link should be of the form:
                     .chunks(60)
                     .map(|c| String::from_utf8(c.to_vec()).unwrap())
                     .collect();
-                Json(json!({ "content": wrapped.join("\n"), "encoding": "base64" }))
-                    .into_response()
+                Json(json!({ "content": wrapped.join("\n"), "encoding": "base64" })).into_response()
             }
-            (&Method::GET, p) if p == format!("/commits/{OID_ALICE}") => Json(json!({
-                "sha": OID_ALICE,
-                "commit": {
-                    "author": { "name": "Alice A.", "email": "alice@example.com", "date": "2026-12-10T08:00:00Z" },
-                    "message": "Add Alice's post\n\nFirst time contributing!",
-                },
-            }))
-            .into_response(),
-            (&Method::GET, "/commits/b0b") => Json(json!({
-                "sha": "b0b",
-                "commit": {
-                    "author": { "name": "Bob", "email": "bob@example.com", "date": "2026-12-11T09:30:00+02:00" },
-                    "message": "Add Bob's post",
-                },
-            }))
-            .into_response(),
-            (&Method::GET, "/users/carol") => Json(json!({ "login": "carol", "id": 303 })).into_response(),
-            (&Method::GET, "/users/dave") => Json(json!({ "login": "dave", "id": 404 })).into_response(),
+            (&Method::GET, "/pulls/108" | "/pulls/109/files") => not_found(),
+            (&Method::GET, p) if p.starts_with("/pulls/") && !p.ends_with("/files") => {
+                let n = &p["/pulls/".len()..];
+                Json(json!({
+                    "state": if n == "104" { "closed" } else { "open" },
+                    "head": { "sha": if n == "101" { OID_ALICE.to_string() } else { format!("head-{n}") } },
+                    "base": { "ref": if n == "105" { "old" } else { "main" } },
+                }))
+                .into_response()
+            }
+            (&Method::GET, p) if p.starts_with("/pulls/") => {
+                let n = p.trim_start_matches("/pulls/").trim_end_matches("/files");
+                let added = match n {
+                    "101" => "* [Alice's post](https://alice.example/post?utm_source=x)",
+                    "106" => "* [Fay's post](https://fay.example/post)\n+* Rust meetup, Berlin",
+                    _ => "* [Some post](https://example.com/)",
+                };
+                let mut files = vec![json!({
+                    "filename": format!("draft/{FILE}"),
+                    "patch": format!("@@ -12,0 +13,2 @@ ### Research\n+{added}\n+"),
+                })];
+                if n == "102" {
+                    files.push(json!({ "filename": "README.md", "patch": "@@ -1 +1 @@\n-a\n+b" }));
+                }
+                Json(files).into_response()
+            }
             (&Method::GET, p) if p == format!("/git/ref/heads/{BRANCH}") => {
                 if mock.branch_exists {
                     Json(json!({ "ref": format!("refs/heads/{BRANCH}"), "object": { "sha": "old" } }))
@@ -1612,28 +1643,32 @@ Each submitted link should be of the form:
                     not_found()
                 }
             }
-            (&Method::GET, "/pulls") => Json(
-                mock.open_pr.map_or_default(|n| {
-                    let mut pr = pr_json(n);
-                    pr["user"]["login"] = json!(mock.pr_author);
-                    vec![pr]
-                }),
-            )
+            (&Method::GET, "/pulls") => Json(mock.open_pr.map_or_default(|n| {
+                let mut pr = pr_json(n);
+                pr["user"]["login"] = json!(mock.pr_author);
+                vec![pr]
+            }))
             .into_response(),
-            (&Method::POST, "/git/trees") => {
-                (StatusCode::CREATED, Json(json!({ "sha": format!("tree-{n}") }))).into_response()
-            }
+            (&Method::POST, "/git/trees") => (
+                StatusCode::CREATED,
+                Json(json!({ "sha": format!("tree-{n}") })),
+            )
+                .into_response(),
             (&Method::POST, "/git/commits") if mock.fail_commit.is_some_and(|f| n >= f) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "message": "boom" })),
             )
                 .into_response(),
-            (&Method::POST, "/git/commits") => {
-                (StatusCode::CREATED, Json(json!({ "sha": format!("commit-{n}") }))).into_response()
-            }
-            (&Method::POST, "/git/refs") => {
-                (StatusCode::CREATED, Json(json!({ "ref": "x", "object": {} }))).into_response()
-            }
+            (&Method::POST, "/git/commits") => (
+                StatusCode::CREATED,
+                Json(json!({ "sha": format!("commit-{n}") })),
+            )
+                .into_response(),
+            (&Method::POST, "/git/refs") => (
+                StatusCode::CREATED,
+                Json(json!({ "ref": "x", "object": {} })),
+            )
+                .into_response(),
             (&Method::PATCH, p) if p == format!("/git/refs/heads/{BRANCH}") => {
                 Json(json!({ "ref": "x", "object": {} })).into_response()
             }
@@ -1687,13 +1722,8 @@ Each submitted link should be of the form:
         let result = open(&http, &api, TOKEN, Some(&app), snap, expected).await;
         let log = log.lock().unwrap().clone();
         for r in &log {
-            // Only the user lookup for co-author trailers goes without the editor's token.
-            if r.path.starts_with("/users/") {
-                assert_ne!(r.auth.as_deref(), Some("Bearer user-token"), "{r:?}");
-            } else {
-                assert_eq!(r.auth.as_deref(), Some("Bearer user-token"), "{r:?}");
-                assert!(r.path.starts_with(REPO), "unexpected request {r:?}");
-            }
+            assert_eq!(r.auth.as_deref(), Some("Bearer user-token"), "{r:?}");
+            assert!(r.path.starts_with(REPO), "unexpected request {r:?}");
         }
         (result, log)
     }
@@ -1715,17 +1745,17 @@ Each submitted link should be of the form:
     }
 
     #[tokio::test]
-    async fn replays_contributors_then_commits_the_section_and_opens_the_pr() {
+    async fn one_commit_merges_in_the_contributor_prs_it_can_and_opens_the_pr() {
         let (result, log) = run(Mock::default()).await;
         assert_eq!(
             result,
             Ok(Opened {
                 number: Some(9160),
                 url: "https://github.com/pr/9160".into(),
-                head_sha: "commit-3".into(),
+                head_sha: "commit-1".into(),
                 new_pr: true,
                 new_branch: true,
-                commits: 3,
+                merged: 1,
             })
         );
         let sigs: Vec<String> = log.iter().map(sig).collect();
@@ -1735,17 +1765,22 @@ Each submitted link should be of the form:
                 "GET ".to_string(),
                 "GET /branches/main".into(),
                 format!("GET /contents/draft/{FILE}"),
-                format!("GET /commits/{OID_ALICE}"),
-                "GET /commits/b0b".into(),
-                format!("GET /commits/{OID_GONE}"),
-                "GET /users/carol".into(),
-                "GET /users/dave".into(),
+                // Carol's PR has a denied link and twixfan's login is refused: not looked up.
+                "GET /pulls/101".into(),
+                "GET /pulls/101/files".into(),
+                "GET /pulls/102".into(),
+                "GET /pulls/102/files".into(),
+                "GET /pulls/104".into(),
+                "GET /pulls/104/files".into(),
+                "GET /pulls/105".into(),
+                "GET /pulls/105/files".into(),
+                "GET /pulls/106".into(),
+                "GET /pulls/106/files".into(),
+                "GET /pulls/108".into(),
+                "GET /pulls/109".into(),
+                "GET /pulls/109/files".into(),
                 format!("GET /git/ref/heads/{BRANCH}"),
                 "GET /pulls".into(),
-                "POST /git/trees".into(),
-                "POST /git/commits".into(),
-                "POST /git/trees".into(),
-                "POST /git/commits".into(),
                 "POST /git/trees".into(),
                 "POST /git/commits".into(),
                 "POST /git/refs".into(),
@@ -1757,75 +1792,40 @@ Each submitted link should be of the form:
             Some(format!("ref={HEAD}").as_str())
         );
         assert_eq!(
-            log[9].query.as_deref(),
+            log[17].query.as_deref(),
             Some(format!("head=rust-lang:{BRANCH}&state=open").as_str())
         );
 
-        // Contributors first, in order of first submission, with their original commits.
+        // One commit by the token's user: the default branch plus Alice's own head as parents.
         let commits = commit_bodies(&log);
-        assert_eq!(
-            commits[0]["author"],
-            json!({ "name": "Alice A.", "email": "alice@example.com", "date": "2026-12-10T08:00:00Z" })
-        );
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].get("author"), None);
+        assert_eq!(commits[0].get("committer"), None);
+        assert_eq!(commits[0]["parents"], json!([HEAD, OID_ALICE]));
         assert_eq!(
             commits[0]["message"],
-            "Add Alice's post\n\nFirst time contributing!"
+            "Community updates for issue 682\n\nMerges contributor PRs:\n- #101 (alice)"
         );
-        assert_eq!(commits[0]["parents"], json!([HEAD]));
-        assert_eq!(
-            commits[1]["author"],
-            json!({ "name": "Bob", "email": "bob@example.com", "date": "2026-12-11T09:30:00+02:00" })
-        );
-        assert_eq!(commits[1]["message"], "Add Bob's post");
-        assert_eq!(commits[1]["parents"], json!(["commit-1"]));
-        // The editor's commit: no author, so it's the token's user, crediting the rest.
-        assert_eq!(commits[2].get("author"), None);
-        assert_eq!(commits[2].get("committer"), None);
-        assert_eq!(
-            commits[2]["message"],
-            "Community updates for issue 682\n\n\
-             Co-authored-by: carol <303+carol@users.noreply.github.com>\n\
-             Co-authored-by: dave <404+dave@users.noreply.github.com>"
-        );
-        assert_eq!(commits[2]["parents"], json!(["commit-2"]));
 
-        // Each tree builds on the last; the contributor commits only add their line.
         let trees: Vec<&Value> = log
             .iter()
             .filter(|r| r.path.ends_with("/git/trees"))
             .filter_map(|r| r.body.as_ref())
             .collect();
         assert_eq!(trees[0]["base_tree"], "tree-0");
-        assert_eq!(trees[1]["base_tree"], "tree-1");
-        let content = |i: usize| trees[i]["tree"][0]["content"].as_str().unwrap().to_string();
         assert_eq!(trees[0]["tree"][0]["path"], format!("draft/{FILE}"));
-        assert_eq!(
-            content(0),
-            BASE.replace(
-                "### Observations/Thoughts\n* [Denied one](https://denied.example/x)\n\n",
-                "### Observations/Thoughts\n* [Denied one](https://denied.example/x)\n\n\
-                 ### Research\n* [Alice's post](https://alice.example/post)\n\n",
-            )
-        );
-        assert_eq!(
-            content(1),
-            content(0).replace(
-                "* [Denied one](https://denied.example/x)\n",
-                "* [Denied one](https://denied.example/x)\n* [Bob's post](https://bob.example/post)\n",
-            )
-        );
-        let snap = snapshot();
-        assert_eq!(content(2), snap.apply(BASE).unwrap());
-        assert!(!content(2).contains("denied.example"));
-        assert!(content(2).contains("Each submitted link should be of the form"));
+        let content = trees[0]["tree"][0]["content"].as_str().unwrap();
+        assert_eq!(content, snapshot().apply(BASE).unwrap());
+        assert!(!content.contains("denied.example"));
+        assert!(content.contains("Each submitted link should be of the form"));
 
         let w = writes(&log);
         assert_eq!(
-            w[6].body,
-            Some(json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": "commit-3" }))
+            w[2].body,
+            Some(json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": "commit-1" }))
         );
         assert_eq!(
-            w[7].body
+            w[3].body
                 .as_ref()
                 .map(|b| (&b["title"], &b["head"], &b["base"])),
             Some((
@@ -1833,6 +1833,38 @@ Each submitted link should be of the form:
                 &json!(BRANCH),
                 &json!("main")
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_preview_names_prs_it_cannot_merge_in() {
+        let (api, _log) = serve(Mock::default()).await;
+        let http = reqwest::Client::new();
+        let p = prepare(&http, &api, Auth::Public, &snapshot(), "main")
+            .await
+            .unwrap();
+        let merged: Vec<i32> = p.merged.iter().map(|m| m.number).collect();
+        assert_eq!(merged, [101]);
+        let skipped: Vec<(i32, &str)> = p
+            .skipped
+            .iter()
+            .map(|k| (k.number, k.why.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                (
+                    102,
+                    "it changes files other than draft/2026-12-16-this-week-in-rust.md"
+                ),
+                (103, "not all its links are in the section"),
+                (104, "it's no longer open"),
+                (105, "it doesn't target main"),
+                (106, "it changes more than its own links"),
+                (107, "its author's login can't go in the commit message"),
+                (108, "GitHub can't find it"),
+                (109, "GitHub can't find it"),
+            ]
         );
     }
 
@@ -1852,7 +1884,7 @@ Each submitted link should be of the form:
         let w = writes(&log);
         let last = w.last().unwrap();
         assert_eq!(sig(last), format!("PATCH /git/refs/heads/{BRANCH}"));
-        assert_eq!(last.body, Some(json!({ "sha": "commit-3", "force": true })));
+        assert_eq!(last.body, Some(json!({ "sha": "commit-1", "force": true })));
         assert!(!w.iter().any(|r| r.path.ends_with("/pulls")), "{w:?}");
     }
 
@@ -1993,7 +2025,7 @@ Each submitted link should be of the form:
     #[tokio::test]
     async fn a_failure_midway_leaves_the_ref_untouched() {
         let mock = Mock {
-            fail_commit: Some(2),
+            fail_commit: Some(1),
             ..Default::default()
         };
         let (result, log) = run(mock).await;
@@ -2016,7 +2048,7 @@ Each submitted link should be of the form:
             result,
             Err(Refused::PrFailed {
                 error: "422 Unprocessable Entity: nope".into(),
-                head: "commit-3".into()
+                head: "commit-1".into()
             })
         );
     }
@@ -2045,7 +2077,7 @@ Each submitted link should be of the form:
         let (result, log) = run_fork(Mock::default()).await;
         let opened = result.unwrap();
         assert_eq!(opened.number, None);
-        assert_eq!(opened.head_sha, "commit-3");
+        assert_eq!(opened.head_sha, "commit-1");
         assert!(
             opened.url.starts_with(&format!(
                 "https://github.com/rust-lang/this-week-in-rust/compare/main...ed:{BRANCH}?expand=1&title=Community+updates+for+issue+682&body="
@@ -2055,14 +2087,14 @@ Each submitted link should be of the form:
         );
         // Every write goes to the fork, with the editor's token; no PR is created.
         let w = writes(&log);
-        assert_eq!(w.len(), 7, "{w:?}");
+        assert_eq!(w.len(), 3, "{w:?}");
         for r in &w {
             assert!(r.path.starts_with(FORK), "{r:?}");
             assert_eq!(r.auth.as_deref(), Some("Bearer user-token"), "{r:?}");
         }
         assert_eq!(
             w.last().unwrap().body,
-            Some(json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": "commit-3" }))
+            Some(json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": "commit-1" }))
         );
         // The TWIR repo is only read, never with the editor's token.
         for r in log.iter().filter(|r| r.path.starts_with(REPO)) {
@@ -2082,7 +2114,9 @@ Each submitted link should be of the form:
             opened_message(&opened, &Target::Fork("ed/this-week-in-rust".into()), true);
         assert_eq!(tone, "ok");
         assert!(
-            msg.starts_with("Pushed 3 commits to ed/this-week-in-rust."),
+            msg.starts_with(
+                "Pushed the section commit to ed/this-week-in-rust, merging 1 contributor PR."
+            ),
             "{msg}"
         );
     }
@@ -2251,19 +2285,36 @@ Each submitted link should be of the form:
     }
 
     #[test]
-    fn already_matching_file_needs_no_commit() {
-        let mut snap = snapshot();
-        snap.links.retain(|l| l.source == Source::Item(1));
-        snap.links[0].proposal = None;
-        let base = snap.apply(BASE).unwrap();
-        snap.known.remove("denied.example/x");
-        let (replay, final_content) = plan(&base, &snap).unwrap();
-        assert!(replay.is_empty());
-        assert_eq!(final_content, base);
+    fn a_merged_in_pr_may_only_add_its_own_links() {
+        let keys = ["a.dev/x".to_string()];
+        let only = "@@ -3,0 +4,2 @@ ### Research\n+* [A](https://a.dev/x)\n+\n\\ No newline at end of file";
+        assert!(only_adds_links(only, &keys));
+        // The same link with tracking noise is still that link.
+        assert!(only_adds_links(
+            "+* [A](https://a.dev/x?utm_source=s)",
+            &keys
+        ));
+        assert!(only_adds_links("+  * [A](https://a.dev/x)", &keys));
+        assert!(!only_adds_links("+* [B](https://b.dev/)", &keys));
+        assert!(!only_adds_links(
+            "+* [A](https://a.dev/x)\n+Some event text",
+            &keys
+        ));
+        assert!(!only_adds_links("-* [Old](https://old.dev/)", &keys));
+        assert!(only_adds_links("@@ -5 +5,0 @@\n-", &keys));
     }
 
     #[test]
-    fn preview_page_shows_diff_commits_and_approvals() {
+    fn already_matching_file_needs_no_commit() {
+        let mut snap = snapshot();
+        snap.links.retain(|l| l.source == Source::Item(1));
+        let base = snap.apply(BASE).unwrap();
+        snap.known.remove("denied.example/x");
+        assert_eq!(plan(&base, &snap).unwrap(), base);
+    }
+
+    #[test]
+    fn preview_page_shows_diff_merges_and_approvals() {
         let snap = snapshot();
         let me = db::User {
             id: 1,
@@ -2283,11 +2334,17 @@ Each submitted link should be of the form:
                 default_branch: "main".into(),
                 open_pr: None,
                 diff: diff(&["## A\n", "* <old>\n"], &["## A\n", "* new\n"]),
-                commits: vec![CommitView {
-                    author: Some("Alice <alice@example.com>".into()),
-                    date: "2026-12-10T08:00:00Z".into(),
-                    message: "Add Alice's post".into(),
-                    adds: Some("Alice's post".into()),
+                message:
+                    "Community updates for issue 682\n\nMerges contributor PRs:\n- #101 (alice)"
+                        .into(),
+                merged: vec![Merged {
+                    number: 101,
+                    login: "alice".into(),
+                    head: OID_ALICE.into(),
+                }],
+                skipped: vec![Skipped {
+                    number: 102,
+                    why: "it changes files outside draft/".into(),
                 }],
                 unvoted: snap.unapproved().cloned().collect(),
             }),
@@ -2301,7 +2358,9 @@ Each submitted link should be of the form:
             html.contains(r#"<span class="add">+ * new</span>"#),
             "{html}"
         );
-        assert!(html.contains("Alice &#60;alice@example.com&#62;"), "{html}");
+        assert!(html.contains("merges 1 PR<"), "{html}");
+        assert!(html.contains("- #101 (alice)"), "{html}");
+        assert!(html.contains("it changes files outside draft/"), "{html}");
         assert!(html.contains("3 links nobody voted on"), "{html}");
         assert!(
             html.contains(r#"name="fingerprint" value="0123456789abcdef""#),

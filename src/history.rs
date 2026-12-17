@@ -134,7 +134,28 @@ pub async fn run(state: &AppState, auth: Auth<'_>, full: bool) -> Result<String>
 async fn scan(state: &AppState, dir: &Path, prs: &[Pr]) -> Result<Vec<store::NewPrSubmission>> {
     fetch_repo(dir).await?;
 
-    let mut oids: Vec<&str> = Vec::new();
+    // A section commit merges contributor PRs into main: read it against main, its first
+    // parent. Any other merge commit (a contributor updating their branch) shows nothing. Also
+    // a merged section branch twix never recorded, e.g. one opened by hand after a failed open.
+    let (mut section_heads, section_numbers) = {
+        let mut conn = state.pool.get().await?;
+        (
+            store::section_pr_heads(&mut conn).await?,
+            store::section_pr_numbers(&mut conn).await?,
+        )
+    };
+    section_heads.extend(
+        prs.iter()
+            // A recorded one's section commit is known; its head may be a later branch update.
+            .filter(|p| !section_numbers.contains(&p.number))
+            .filter(|p| p.merged_by.is_some())
+            .filter(|p| {
+                p.head_ref_name
+                    .starts_with(crate::section_pr::BRANCH_PREFIX)
+            })
+            .map(|p| p.head_ref_oid.clone()),
+    );
+    let (mut oids, mut section_oids): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
     let mut seen = HashSet::new();
     for pr in prs {
         if let Some(total) = pr.commits.total_count
@@ -147,17 +168,28 @@ async fn scan(state: &AppState, dir: &Path, prs: &[Pr]) -> Result<Vec<store::New
             );
         }
         for c in pr.commits() {
-            if seen.insert(c.commit.oid.as_str()) {
-                oids.push(&c.commit.oid);
+            let oid = c.commit.oid.as_str();
+            if seen.insert(oid) {
+                if section_heads.contains(oid) {
+                    section_oids.push(oid);
+                } else {
+                    oids.push(oid);
+                }
             }
         }
     }
     progress(
         state,
-        format!("Reading the links added by {} commits…", oids.len()),
+        format!(
+            "Reading the links added by {} commits…",
+            oids.len() + section_oids.len()
+        ),
     );
     let sections = community_sections(state).await?;
-    let added = git::added_links(dir, &oids, &sections).await?;
+    let mut added = git::added_links(dir, &oids, &sections, false).await?;
+    if !section_oids.is_empty() {
+        added.extend(git::added_links(dir, &section_oids, &sections, true).await?);
+    }
 
     let mut rows = Vec::new();
     let mut keys = HashSet::new();
@@ -178,7 +210,7 @@ async fn scan(state: &AppState, dir: &Path, prs: &[Pr]) -> Result<Vec<store::New
                 .and_then(|a| a.user.as_ref())
                 .map(|u| u.login.as_str());
             // Section PRs' rows are reworked when stored: store::compile_section_rows.
-            let login = credited(pr.state, pr_author, commit_author);
+            let login = credited(pr.state, merged_by.is_some(), pr_author, commit_author);
             for l in lines {
                 let Some(link) = links::parse(&l.url) else {
                     continue;
@@ -222,9 +254,15 @@ pub(crate) async fn community_sections(state: &AppState) -> Result<HashSet<Strin
 
 /// Who a commit's links are credited to. Merged batch PRs by editors carry contributors'
 /// commits, so the commit author gets the credit; elsewhere anyone can forge a commit author, so
-/// the PR author does.
-fn credited(state: PrState, pr_author: Option<&str>, commit_author: Option<&str>) -> String {
-    if state == PrState::Merged {
+/// the PR author does. A PR that GitHub marked merged because a batch PR carried its commits has
+/// no merger: it counts like an unmerged one here.
+fn credited(
+    state: PrState,
+    has_merger: bool,
+    pr_author: Option<&str>,
+    commit_author: Option<&str>,
+) -> String {
+    if state == PrState::Merged && has_merger {
         commit_author.or(pr_author)
     } else {
         pr_author
@@ -281,7 +319,7 @@ const QUERY: &str = r"query($owner: String!, $name: String!, $cursor: String, $f
     pullRequests(first: $first, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number state createdAt updatedAt
+        number state createdAt updatedAt headRefName headRefOid
         author { login }
         mergedBy { login }
         commits(first: 60) { totalCount nodes { commit { oid author { user { login } } } } }
@@ -331,6 +369,10 @@ struct Pr {
     updated_at: DateTime<Utc>,
     author: Option<Login>,
     merged_by: Option<Login>,
+    #[serde(default)]
+    head_ref_name: String,
+    #[serde(default)]
+    head_ref_oid: String,
     commits: Nodes<CommitNode>,
     /// The last commits too: a section PR's editor commit comes after up to one per link.
     tail: Nodes<CommitNode>,
@@ -533,10 +575,15 @@ mod tests {
     #[test]
     fn merged_prs_credit_commit_authors_others_the_pr_author() {
         let m = PrState::Merged;
-        assert_eq!(credited(m, Some("Ed"), Some("Alice")), "alice");
-        assert_eq!(credited(m, Some("Ed"), None), "ed");
-        assert_eq!(credited(PrState::Closed, Some("Bob"), Some("Alice")), "bob");
-        assert_eq!(credited(PrState::Open, None, None), "ghost");
+        assert_eq!(credited(m, true, Some("Ed"), Some("Alice")), "alice");
+        assert_eq!(credited(m, true, Some("Ed"), None), "ed");
+        // Marked merged because a batch PR carried its commit: the PR author, not the commit's.
+        assert_eq!(credited(m, false, Some("Bob"), Some("Alice")), "bob");
+        assert_eq!(
+            credited(PrState::Closed, false, Some("Bob"), Some("Alice")),
+            "bob"
+        );
+        assert_eq!(credited(PrState::Open, false, None, None), "ghost");
     }
 
     #[test]

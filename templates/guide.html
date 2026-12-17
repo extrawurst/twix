@@ -218,13 +218,13 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
 <details class="layer">
   <summary><span class="layer-title">The section PR</span><span class="layer-hint">the export as a PR, posted as you</span></summary>
   <div class="layer-body">
-    <p>Instead of pasting the export, open it as a PR. <b>Preview section PR</b> on the Draft page shows the diff, the commits and the links nobody voted on yet. Nothing is written before you confirm.
+    <p>Instead of pasting the export, open it as a PR. <b>Preview section PR</b> on the Draft page shows the diff, the commit with the contributor PRs it merges in, and the links nobody voted on yet. Nothing is written before you confirm.
     It needs the GitHub App with <b>Contents</b> and <b>Pull requests: read &amp; write</b>; the home page shows whether it has them.
     Until then, the branch goes to <b>your fork</b> instead: fork the repo under your account (keep its name) and install the app on just that fork. twix pushes the branch there and links you to GitHub's page for opening the PR, already filled in; Open it right away: twix picks the PR up once you've opened it, and only then locks voting. If you push to that branch yourself (or use GitHub's "Update branch"), twix no longer picks the PR up; preview and push again instead. The home page shows whether your fork is ready.</p>
     <figure>
     <div class="diagram">
 <svg class="dg" viewBox="0 0 950 300" role="img" aria-labelledby="spr-title">
-  <title id="spr-title">The branch holds each contributor's original commit, then yours. Once open, voting is locked; closing the PR unmerged reopens it, a merge keeps it closed.</title>
+  <title id="spr-title">The branch is one commit of yours, merging in main and each contributor PR whose links are all in the section. Once open, voting is locked; closing the PR unmerged reopens it, a merge keeps it closed.</title>
   <defs>
     <marker id="spr-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker>
   </defs>
@@ -235,19 +235,19 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
   <text class="t" x="90" y="70" text-anchor="middle">main</text>
   <text class="s" x="90" y="88" text-anchor="middle">the draft as it is</text>
   <rect class="tbl" x="205" y="46" width="160" height="56" rx="4"/>
-  <text class="t" x="285" y="70" text-anchor="middle">@alice's commit</text>
-  <text class="s" x="285" y="88" text-anchor="middle">adds her link</text>
+  <text class="t" x="285" y="70" text-anchor="middle">@alice's PR</text>
+  <text class="s" x="285" y="88" text-anchor="middle">her own commits</text>
   <rect class="tbl" x="390" y="46" width="160" height="56" rx="4"/>
-  <text class="t" x="470" y="70" text-anchor="middle">@bob's commit</text>
-  <text class="s" x="470" y="88" text-anchor="middle">adds his link</text>
+  <text class="t" x="470" y="70" text-anchor="middle">@bob's PR</text>
+  <text class="s" x="470" y="88" text-anchor="middle">his own commits</text>
   <rect class="fn" x="575" y="46" width="160" height="56" rx="4"/>
   <text class="t" x="655" y="70" text-anchor="middle">your commit</text>
-  <text class="s" x="655" y="88" text-anchor="middle">links = the export</text>
+  <text class="s" x="655" y="88" text-anchor="middle">merges all · = the export</text>
   <rect class="box" x="790" y="46" width="140" height="56" rx="4"/>
   <text class="t" x="860" y="70" text-anchor="middle">PR into main</text>
   <text class="s" x="860" y="88" text-anchor="middle">opened or updated</text>
-  <path class="edge" d="M160,74 H202" marker-end="url(#spr-arrow)"/>
-  <path class="edge" d="M365,74 H387" marker-end="url(#spr-arrow)"/>
+  <path class="edge" d="M160,60 C260,18 520,18 610,44" marker-end="url(#spr-arrow)"/>
+  <path class="edge" d="M365,90 C420,112 540,112 590,103" marker-end="url(#spr-arrow)"/>
   <path class="edge" d="M550,74 H572" marker-end="url(#spr-arrow)"/>
   <path class="edge" d="M735,74 H787" marker-end="url(#spr-arrow)"/>
 
@@ -275,8 +275,8 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     <ul>
       <li><b>Contributor links are parsed, not copied.</b> twix reads the URL, title, tags and category from each open PR. They go through voting like any other link, and editors can fix the title, category, tags or author (<b>Edit</b> on the card). The URL is cleaned up: tracking parameters like <code>utm_…</code> and in-page anchors go.</li>
       <li><b>Only link lines change.</b> Headings, comments and blank lines stay. If the file has links twix doesn't know, it asks for an import first.</li>
-      <li><b>Contributors keep their authorship:</b> a link from someone's PR comes in their original commit, but with our version of the line: the cleaned URL and any edits. If twix doesn't have that commit, your commit gets a <code>Co-authored-by</code> line for them.</li>
-      <li><b>Your commit comes last:</b> it adds the links submitted here, drops denied ones and sorts them like the export.</li>
+      <li><b>One commit, yours:</b> it sets the section to the export: the links submitted here, contributors' links with our version of the line (cleaned URL, any edits), denied ones dropped, sorted like the export.</li>
+      <li><b>Contributor PRs are merged in, not copied</b>, like <code>tools/submerge</code> in the TWIR repo: your commit's parents are <code>main</code> plus each open contributor PR whose links are all in the section and that only adds its links to this draft file, so their own commits come along and GitHub marks those PRs merged once the section PR merges. Any other open contributor PR (a denied link, other changes, another file or branch) isn't merged in, since nothing else it changed would make it; the preview lists those to close by hand. The section PR must be merged with a merge commit, not squashed or rebased.</li>
       <li><b>Only its own branch:</b> twix force-updates <code>community-updates-&lt;issue&gt;</code>, and only if its head is still twix's last push. If anyone else pushed to it, twix stops.</li>
       <li><b>Afterwards:</b> the PR is recorded in <code>section_prs</code>. Once it merges, a PR scan runs and credits the links nobody voted on to whoever opened it, like any editor's batch PR, unless an earlier merged PR already carried them.</li>
       <li><b>Voting</b> is locked while it's open, and also while an editorial PR is open (see <i>Editors on GitHub</i>).</li>
@@ -318,7 +318,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     <details class="sublayer">
       <summary>The exact rules</summary>
       <ul>
-        <li>Suggestions are <code>pr_submissions</code> rows that aren't <code>bulk</code> (a commit adding more than 5 links, or any commit of a PR in <code>section_prs</code>). In merged PRs they're credited to the commit author, so contributors still get credit when an editor's batch PR carries their commit. In open and closed PRs they're credited to the PR author: anyone can put someone else's name on a commit, and a closed PR shouldn't count against them.</li>
+        <li>Suggestions are <code>pr_submissions</code> rows that aren't <code>bulk</code> (a commit adding more than 5 links, or any commit of a PR in <code>section_prs</code>). In PRs someone merged they're credited to the commit author, so contributors still get credit when an editor's batch PR carries their commit. In open and closed PRs, and in PRs GitHub marked merged because a batch PR merged their commits (no merger), they're credited to the PR author: anyone can put someone else's name on a commit, and a closed PR shouldn't count against them.</li>
         <li>An editor's merged proposal doesn't count when someone else's merged PR had the same link first: that's tidying the draft. Editors here are everyone who merged a PR or added links in bulk. Two outside contributors whose merged PRs had the same link both get credit.</li>
         <li>Every row of a PR from <code>section_prs</code> is <code>bulk</code> and credited to the PR's author: they compiled the section. It only names the approver; contributors' suggestions come from their own PRs. This is applied whenever rows are saved or a section PR is recorded, whichever comes first.</li>
         <li>The approver is the first ✓ voter on the link (in <code>ratings</code>). A ✓ on its line in a contributor PR (<code>pr_link_ratings</code>) counts too while it hasn't been copied to the link, if the voter has no vote on the link itself and it was cast after the issue before came out and at most a day after this one's date. Without votes, it's who merged the outside PR, or the author of the editor PR that carried the link, section PRs included.</li>
@@ -464,7 +464,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
           <h3><span class="num">4</span> PR history scan</h3>
           <ul>
             <li>Admins can start it with their GitHub sign-in, which is only kept in memory for that run. It also runs on its own, with the server's read-only token, when a section PR merges, and again on later syncs until one succeeds. Never before an admin's first scan, which reads every PR.</li>
-            <li>Fetches every PR branch ever opened and reads which links each commit added (a PR's first and last 60 commits).</li>
+            <li>Fetches every PR branch ever opened and reads which links each commit added (a PR's first and last 60 commits). The section commit twix pushed, or the head of a merged <code>community-updates-…</code> branch twix didn't record, is read against <code>main</code>, its first parent; other merge commits add nothing.</li>
             <li>Stores who proposed what (and in which commit), how the PR ended, who merged it, and the last editor comment in <code>pr_submissions</code>.</li>
             <li>A commit that adds more than 5 links is treated as an editor collecting links rather than a suggestion, and gets flagged <code>bulk</code>.</li>
           </ul>

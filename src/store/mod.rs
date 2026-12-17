@@ -4,7 +4,7 @@
 //!   describes under "Credit and history".
 //! - `drafts`: issues, items, votes on them, and rekeying.
 //! - `pr_links`: links in open PRs, PRs closed from twix, and the PR history scan's rows.
-//! - `section_prs`: section PRs opened from twix and the proposals their commits come from.
+//! - `section_prs`: section PRs opened from twix.
 //!
 //! Words with one meaning throughout:
 //! - "Denied" is an editor's vote against a draft item or PR link (`Verdict::Denied`).

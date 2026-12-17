@@ -1,12 +1,11 @@
-//! Section PRs: the PR an editor opens from twix to set an issue's community section, and the
-//! contributor proposals its commits are replayed from.
+//! Section PRs: the PR an editor opens from twix to set an issue's community section.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::Result;
 use diesel::{
     prelude::*,
-    sql_types::{Array, Int4, Nullable, Text, Timestamptz},
+    sql_types::{Int4, Nullable, Text, Timestamptz},
 };
 use diesel_async::{AsyncConnection, RunQueryDsl};
 
@@ -90,42 +89,14 @@ pub async fn section_pr_numbers(conn: &mut Conn) -> Result<HashSet<i32>> {
         .collect())
 }
 
-/// The earliest contributor proposal of a link, from the PR history or an open-PR sync.
-#[derive(Debug, Clone, QueryableByName)]
-pub struct Proposal {
-    #[diesel(sql_type = Text)]
-    pub url_key: String,
-    #[diesel(sql_type = Text)]
-    pub login: String,
-    /// The commit that added it; None for rows stored before commits were recorded.
-    #[diesel(sql_type = Nullable<Text>)]
-    pub commit_oid: Option<String>,
-    #[diesel(sql_type = Int4)]
-    pub pr_number: i32,
-    #[diesel(sql_type = Timestamptz)]
-    pub at: chrono::DateTime<chrono::Utc>,
-}
-
-/// Per url_key, the first PR that proposed it. Bulk rows are editors, not contributors.
-pub async fn first_proposals(
-    conn: &mut Conn,
-    keys: &[String],
-) -> Result<HashMap<String, Proposal>> {
-    let rows: Vec<Proposal> = diesel::sql_query(
-        "SELECT DISTINCT ON (url_key) url_key, login, commit_oid, pr_number, at FROM (
-            SELECT url_key, github_login AS login, commit_oid, pr_number, pr_created_at AS at
-            FROM pr_submissions WHERE NOT bulk AND url_key = ANY($1)
-            UNION ALL
-            SELECT url_key, pr_author, commit_oid, pr_number, pr_created_at
-            FROM pr_links WHERE url_key = ANY($1)
-         ) p
-         WHERE pr_number NOT IN (SELECT pr_number FROM section_prs)
-         ORDER BY url_key, at, pr_number, commit_oid IS NULL",
-    )
-    .bind::<Array<Text>, _>(keys)
-    .load(conn)
-    .await?;
-    Ok(rows.into_iter().map(|p| (p.url_key.clone(), p)).collect())
+/// The section commit each section PR's branch was last pushed to.
+pub async fn section_pr_heads(conn: &mut Conn) -> Result<HashSet<String>> {
+    Ok(section_prs::table
+        .select(section_prs::head_sha)
+        .load::<String>(conn)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 pub struct NewSectionPr<'a> {
