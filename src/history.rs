@@ -33,6 +33,7 @@ pub fn spawn(state: AppState, token: Option<String>, by: &str) -> bool {
         run(&state, auth, false).await
     });
     if started {
+        crate::metrics::pr_scan_started();
         tracing::info!(%by, "PR scan started");
     }
     started

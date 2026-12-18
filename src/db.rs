@@ -5,7 +5,10 @@ use diesel::prelude::*;
 use diesel_async::{
     AsyncPgConnection, RunQueryDsl,
     async_connection_wrapper::AsyncConnectionWrapper,
-    pooled_connection::{AsyncDieselConnectionManager, ManagerConfig, deadpool::Pool},
+    pooled_connection::{
+        AsyncDieselConnectionManager, ManagerConfig,
+        deadpool::{Hook, Pool},
+    },
 };
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use futures_util::FutureExt as _;
@@ -141,6 +144,8 @@ fn tls() -> tokio_postgres_rustls::MakeRustlsConnect {
 }
 
 async fn connect(url: &str) -> Result<AsyncPgConnection, ConnectionError> {
+    // Attempts, failed ones too: even those can wake Neon.
+    crate::metrics::db_connect();
     let bad = |e: String| ConnectionError::BadConnection(e);
     let mut config: tokio_postgres::Config = url.parse().map_err(|e| bad(format!("{e}")))?;
     // Neon cold starts take a few seconds; anything far beyond that is an outage.
@@ -178,6 +183,15 @@ pub async fn pool(url: &str) -> Result<DbPool> {
         AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(url, manager_config);
     // Without timeouts a slow or unreachable Neon hangs requests instead of failing them.
     let pool = Pool::builder(manager)
+        // A checkout ends in one successful ping or one new connection: what keeps Neon awake.
+        .post_create(Hook::sync_fn(|_, _| {
+            crate::metrics::db_checkout();
+            Ok(())
+        }))
+        .post_recycle(Hook::sync_fn(|_, _| {
+            crate::metrics::db_checkout();
+            Ok(())
+        }))
         .max_size(8)
         .wait_timeout(Some(Duration::from_secs(30)))
         .create_timeout(Some(Duration::from_secs(30)))

@@ -13,7 +13,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use crate::{
-    AppState, git, github, history, import, links, section_pr,
+    AppState, git, github, history, import, links, metrics, section_pr,
     store::{self, PrState},
     twir,
 };
@@ -137,6 +137,7 @@ async fn sync_logged(state: &AppState, trigger: &str) {
     match sync(state).await {
         Ok(summary) => tracing::info!(%summary, trigger, "open PR sync"),
         Err(e) => {
+            metrics::sync("failed");
             tracing::warn!(error = ?e, trigger, "open PR sync failed");
             // An expired token fails every sync; find out now, not at the next tick.
             github::check_token(&state.http, github::API).await;
@@ -177,6 +178,7 @@ pub async fn sync(state: &AppState) -> Result<String> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(Utc::now());
     let Some((res, etag)) = list else {
+        metrics::sync("unchanged");
         return Ok("Open PRs unchanged.".into());
     };
     let prs: Vec<github::Pr> = res.json().await?;
@@ -194,6 +196,7 @@ pub async fn sync(state: &AppState) -> Result<String> {
     seen.sort();
     if cache.seen.as_ref() == Some(&seen) {
         cache.etag = etag;
+        metrics::sync("unchanged");
         return Ok("Open PRs unchanged.".into());
     }
     cache.scan_check = None;
@@ -271,7 +274,10 @@ pub async fn sync(state: &AppState) -> Result<String> {
         left.merged,
         left.closed
     );
-    if failed > 0 {
+    if failed == 0 {
+        metrics::sync("synced");
+    } else {
+        metrics::sync("incomplete");
         summary.push_str(&format!(" {failed} PRs failed; see logs."));
         // Nothing is cached then, so every tick redoes the whole sync and Neon never sleeps.
         tracing::warn!(

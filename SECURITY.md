@@ -155,6 +155,10 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 - `DEV_LOGIN` signs you in without GitHub. It only works in debug builds (`src/config.rs`), makes
   the server listen on loopback only (`src/main.rs`), and creates an admin only in an empty
   database (`db::dev_user`). With it on, every sign-in that would need a GitHub token is refused.
+- `METRICS_PORT` serves Prometheus metrics (`src/metrics.rs`) without auth, on a port of its
+  own that only the cluster reaches; the ingress routes the app port only. They hold counts and
+  timings per route pattern (unknown paths are all `unmatched`), no names or links, and reading
+  them never touches the database. An unparsable `METRICS_PORT` stops startup.
 - CD (`.github/workflows/cd.yml`) runs on pushes to `master` and manual dispatch, never on pull
   requests. `KUBE_CONFIG` lives in the `production` environment, which the repo settings limit
   to `master`. Third-party actions in the deploy job are pinned to commits. The kubeconfig is
