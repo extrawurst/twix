@@ -14,13 +14,14 @@ A comment, then a close, on a pull request. Both writes are in one function, `cl
 `src/prs/close_pr.rs`, and run only:
 
 1. after an editor picks a standard reply on a confirm page and signs in with GitHub again;
-2. for a PR twix lists as a community-link PR (`store::pr_is_known`), never twice at once;
+2. for a PR twix has listed as a community-link PR (`store::pr_is_known`) and that isn't a
+   section PR, never twice at once;
 3. after re-fetching the PR: it must be in the TWIR repo, still open, and at the head commit
    the editor reviewed;
 4. if the editor's own GitHub account has triage, push, maintain or admin access to the repo.
 
-The comment goes first and the close only follows if it worked. A retry reuses the editor's
-earlier reply. The client follows no redirects (`github::write::client`). The texts are in
+The comment goes first and the close only follows if it worked. A retry reuses a standard reply
+the editor already posted on that PR. The client follows no redirects (`github::write::client`). The texts are in
 `responses/`.
 
 ### The section PR
@@ -63,7 +64,7 @@ They run only:
 5. if no branch name, commit message or PR text mentions twix;
 6. if no other section PR for the issue is still open.
 
-All reads come before the first write, and the ref only moves once every commit exists. The
+All reads come before the first write, and the ref only moves once the commit exists. The
 client follows no redirects. Only after GitHub accepted everything does twix record the PR in
 `section_prs`. Recording approves nothing: once the PR merges, the PR history scan credits the
 links nobody voted on to the PR's author, as for any editor's batch PR.
@@ -76,12 +77,14 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 - **Used for**, depending on why you signed in: `GET /user` to identify you, then one of:
   - the GitHub App check (`github::app::diagnose`, `github::app::fork_missing`): which
     installations of the app you can see, and whether your fork can take the section branch;
-  - one PR close (`close_pr::close`): the requests above, and nothing else;
+  - one PR close (`close_pr::close`): the requests above, the reads they're checked with (the
+    PR, your access via `GET /repos/{repo}`, the PR's comments), and nothing else;
   - one section PR (`open` in `section_pr/open.rs`): the requests above plus the reads they're
     built from.
-    Through a fork, your token only reads the fork (`GET /repos/{fork}`, `/user/installations`)
-    and writes to it; the TWIR repo is read with the server token, or without one when
-    `GITHUB_TOKEN` is unset (GitHub then allows 60 requests an hour);
+    Through a fork, your token only reads the fork and the app's installation on it
+    (`GET /repos/{fork}`, `/user/installations`, `/user/installations/{id}/repositories`) and
+    writes to it; the TWIR repo and the fork's branch are read with the server token, or without
+    one when `GITHUB_TOKEN` is unset (GitHub then allows 60 requests an hour);
   - an admin's PR history scan (`history::graphql_page`): GraphQL reads of the repo's PRs.
 - Every GitHub API request is built in `src/github.rs` or its `write` module (the OAuth sign-in
   exchange aside). Outside `write`, it only offers GETs (`github::request`) and one GraphQL read
@@ -92,15 +95,15 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
   only through a `write::Writer`, which is built in two places, `close_pr::close` and
   `open` in `section_pr/open.rs`: `grep -rn "write::Writer" src`.
 - The optional server `GITHUB_TOKEN` (`Auth::Public`) is only sent with reads of public data, to
-  raise rate limits: GET requests such as the section PR preview and its `GET /users/{login}`
-  lookups, and the GraphQL reads of the PR history scan that starts on its own when a section
-  PR merges, retried on later syncs until one succeeds (GraphQL needs a token, so without one
+  raise rate limits: GET requests such as the section PR preview and the `GET /users/{login}`
+  lookup when an admin adds a user, and the GraphQL reads of the PR history scan that starts on
+  its own when a section PR merges, retried hourly until one succeeds (GraphQL needs a token, so without one
   that scan is skipped and logged). It only runs after an admin's first scan, so it never
   reads the whole history.
   Use a fine-grained token with "Public repositories (read-only)" and no permissions. If GitHub
   rejects it (401, or a 403 that isn't a rate limit, on the token check; a 401 on the PR scan
   also counts), twix stops sending it, reads unauthenticated, and shows "GitHub token
-  rejected" in the top bar; it re-checks every 10 minutes (`github::check_token`). The one
+  rejected" in the top bar; it re-checks every 10 minutes and after a failed sync (`github::check_token`). The one
   exception is the CLI: `just scan-prs` sets it to your own `gh` token and runs the PR scan
   with it.
 - **GitHub App permissions**: Pull requests: read & write, to comment on, close and open PRs.
@@ -111,12 +114,13 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 ## Who can do what
 
 - Every route but those in `PUBLIC` (`src/main.rs`) sits behind `auth::members_only`: only active
-  users that an admin added get through. The test `members_only_routes_refuse_strangers` sweeps
+  users on the list get through: added by an admin, or seeded from `EDITOR_WHITELIST` (as
+  editors) while no user exists. The test `members_only_routes_refuse_strangers` sweeps
   every member route without a session and with a forged one.
 - Roles (`db::Role`), checked per handler by extractors in `src/auth.rs`:
   - `SignedIn`, any role. Readers can browse.
   - `CanEdit`, editors and admins: vote, collapse (only for themselves), submit
-    and edit draft links, close PRs, open the section PR, run the GitHub App check, sync the
+    links, edit draft and open-PR links, close PRs, open the section PR, run the GitHub App check, sync the
     open PRs now (only with the server token).
   - `IsAdmin`, admins only: manage users, run the import, start the PR scan.
 - Deactivating a user (`db::deactivate`, admins only, not yourself) takes effect on their next
@@ -125,8 +129,9 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 ## Sessions and the browser
 
 - The session is a private (encrypted and authenticated) cookie holding `{user id}.{issued at}`,
-  keyed by `SESSION_KEY`. It is `HttpOnly`, `SameSite=Lax`, and `Secure` over https. It expires
-  after 30 days, and the user is re-read from the database on every request.
+  keyed by `SESSION_KEY`. It is `HttpOnly`, `SameSite=Lax`, and `Secure` over https. twix refuses
+  it 30 days after it was issued (the cookie itself is a browser-session cookie), and the user is
+  re-read from the database on every request.
 - Logout sets `users.signed_out_at`, which voids every session of that user issued before it,
   on all devices, including copied cookies. A browser still holding such a cookie gets it
   cleared on its next visit.
@@ -143,8 +148,9 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 - **PR content** is fetched with git into a bare repo (`src/twir/git.rs`) and never checked out. twix
   only reads the lines that commits added (`git log -p`). git runs with timeouts and never
   prompts for credentials.
-- **Section PR**: contributor commit messages and authors are read from GitHub and copied
-  verbatim into the new commits; the preview shows them escaped like everything else.
+- **Section PR**: contributors' commits come along untouched, as parents of the section commit.
+  Its own message only names the merged PRs by number and author login; the preview shows them
+  escaped like everything else.
 - **Markdown parsing**: lines over 2000 bytes or containing NUL are ignored (`twir::item_line`).
   At most 50 links are taken from one open PR (`src/prs/open_prs.rs`).
 - **URLs**: every link URL that twix stores went through `links::parse`, which only accepts

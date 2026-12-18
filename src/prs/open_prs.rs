@@ -73,7 +73,7 @@ pub struct EditorialPr {
     pub files: Vec<String>,
 }
 
-/// More links than this from an editor make their PR an editorial one.
+/// This many links or more from an editor make their PR an editorial one.
 const EDITORIAL_MIN_LINKS: usize = 2;
 
 #[derive(Default)]

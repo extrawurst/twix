@@ -21,7 +21,7 @@ Needs Rust, Docker and [just](https://github.com/casey/just). No GitHub App or c
 ```sh
 just setup    # .env with dev login, local Postgres in Docker, all TWIR issues imported
 just dev      # http://localhost:3000, "Sign in" logs you in as DEV_LOGIN (admin)
-just check    # what CI runs
+just check    # what CI runs (CI adds the database tests: just test-db)
 ```
 
 `just sync-prs` pulls in the open community PRs, `just scan-prs` the PR history (uses your
@@ -30,7 +30,6 @@ just check    # what CI runs
 ## Future
 
 * rate submissions through an API: how much AI is in a post
-* close community PRs once the update section is generated with the appropriate feedback
 
 ## License
 
