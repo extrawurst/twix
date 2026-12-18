@@ -82,7 +82,9 @@ pub async fn edit_save(
     };
     if link.key != item.url_key {
         // A different link drops its votes, which the lock is there to keep.
-        if let Some(pr) = super::list::voting_locked_by(&state, &mut conn).await? {
+        if store::item_has_votes(&mut conn, id).await?
+            && let Some(pr) = super::list::voting_locked_by(&state, &mut conn).await?
+        {
             let msg = format!(
                 "The URL can't change while community PR #{pr} is open or merged: that would \
                  clear the link's votes. Title, category, tags and author can."

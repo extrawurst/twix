@@ -547,7 +547,7 @@ pub async fn finish(
                 "error",
                 format!(
                     "Your comment is posted, but closing PR #{number} failed ({error}). Close it \
-                     by hand on GitHub, or try again here: a retry reuses your comment."
+                     by hand on GitHub, or try again here: a retry with the same reply reuses your comment."
                 ),
                 Some(comment_url),
             )

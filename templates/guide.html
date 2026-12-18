@@ -208,7 +208,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     </figure>
     <ul>
       <li><b>Accepted</b> adds the PR's links to the current draft, submitted by you, with their votes. Links already there stay as they are and get the PR's votes; links already in another issue aren't added again.</li>
-      <li><b>If something fails:</b> a failed reply leaves the PR open; after a failed close the reply is already posted: close the PR by hand, or try again here, which reuses your reply.</li>
+      <li><b>If something fails:</b> a failed reply leaves the PR open; after a failed close the reply is already posted: close the PR by hand, or try again here: picking the same reply reuses it.</li>
       <li><b>Recorded</b> in <code>pr_closures</code> and listed on the Draft page for a week.</li>
       <li><b>The replies</b> are <code>responses/accepted.md</code> and <code>responses/not-accepted.md</code>: change them with a PR. <code>{author}</code> is the PR author; they must not mention twix (a test checks).</li>
     </ul>
@@ -279,7 +279,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
       <li><b>Contributor PRs are merged in, not copied</b>, like <code>tools/submerge</code> in the TWIR repo: your commit's parents are <code>main</code> plus each open contributor PR whose links are all in the section and that only adds its links to this draft file, so their own commits come along and GitHub marks those PRs merged once the section PR merges. Any other open contributor PR (a denied link, other changes, another file or branch) isn't merged in, since nothing else it changed would make it; the preview lists those to close by hand. The section PR must be merged with a merge commit, not squashed or rebased.</li>
       <li><b>Only its own branch:</b> twix force-updates <code>community-updates-&lt;issue&gt;</code>, and only if its head is still twix's last push. If anyone else pushed to it, twix stops.</li>
       <li><b>Afterwards:</b> the PR is recorded in <code>section_prs</code>. Once it merges, a PR scan runs and credits the links nobody voted on to whoever opened it, like any editor's batch PR, unless an earlier merged PR already carried them.</li>
-      <li><b>Voting</b> is locked while it's open and stays locked once it merges; closing it unmerged opens voting again. It's also locked while an editorial PR is open (see <i>Editors on GitHub</i>). Submitting and editing links still work, except changing a link's URL, since that would clear its votes.</li>
+      <li><b>Voting</b> is locked while it's open and stays locked once it merges; closing it unmerged opens voting again. It's also locked while an editorial PR is open (see <i>Editors on GitHub</i>). Submitting and editing links still work, except changing the URL of a link that has votes, since that would clear them.</li>
       <li><b>Safety:</b> a fresh GitHub sign-in, your push access checked, nothing written if anything changed since the preview, one run at a time. Nothing mentions twix; GitHub shows our app's badge.</li>
     </ul>
   </div>

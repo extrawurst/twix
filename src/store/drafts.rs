@@ -296,6 +296,15 @@ pub async fn item_is_rateable(conn: &mut Conn, item_id: i32) -> Result<bool> {
         > 0)
 }
 
+/// Whether anyone voted on the item: the votes a URL change would delete.
+pub async fn item_has_votes(conn: &mut Conn, item_id: i32) -> Result<bool> {
+    Ok(diesel::select(diesel::dsl::exists(
+        ratings::table.filter(ratings::item_id.eq(item_id)),
+    ))
+    .get_result(conn)
+    .await?)
+}
+
 /// What a vote is on.
 #[derive(Clone, Copy)]
 pub enum VoteOn {
