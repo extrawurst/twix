@@ -8,7 +8,6 @@ use std::{collections::HashSet, path::Path, sync::PoisonError, time::Duration};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::json;
 
 use crate::{
     AppState, git,
@@ -332,22 +331,6 @@ async fn fetch_repo(dir: &Path) -> Result<()> {
 
 // ---------- GitHub GraphQL ----------
 
-const QUERY: &str = r"query($owner: String!, $name: String!, $cursor: String, $first: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequests(first: $first, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number state createdAt updatedAt mergedAt headRefName headRefOid
-        author { login }
-        mergedBy { login }
-        commits(first: 60) { totalCount nodes { commit { oid author { user { login } } } } }
-        tail: commits(last: 60) { nodes { commit { oid author { user { login } } } } }
-        comments(last: 3) { nodes { author { login } body } }
-      }
-    }
-  }
-}";
-
 #[derive(Deserialize)]
 struct Gql {
     data: Option<Data>,
@@ -495,13 +478,8 @@ async fn graphql_page(
     cursor: Option<&str>,
     first: u32,
 ) -> Result<Option<PrPage>> {
-    let body = json!({ "query": QUERY, "variables": {
-        "owner": github::owner(), "name": github::name(), "cursor": cursor, "first": first
-    } });
-    let url = format!("{}/graphql", github::API);
-    let res = match github::request(&state.http, reqwest::Method::POST, &url, auth)
+    let res = match github::pr_history(&state.http, auth, cursor, first)
         .timeout(Duration::from_secs(30))
-        .json(&body)
         .send()
         .await
     {

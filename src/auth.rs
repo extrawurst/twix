@@ -273,17 +273,12 @@ pub async fn callback(
     };
 
     let url = format!("{}/user", github::API);
-    let gh_user: GithubUser = github::request(
-        &state.http,
-        reqwest::Method::GET,
-        &url,
-        Auth::User(&access_token),
-    )
-    .send()
-    .await?
-    .error_for_status()?
-    .json()
-    .await?;
+    let gh_user: GithubUser = github::request(&state.http, &url, Auth::User(&access_token))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
     match db::user_for_github_user(&state.pool, gh_user.id, &gh_user.login).await? {
         Some(user) => {

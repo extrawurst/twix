@@ -18,18 +18,17 @@ use axum::{
 };
 use axum_extra::extract::PrivateCookieJar;
 use base64::Engine as _;
-use reqwest::Method;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     AppError, AppState, auth,
     auth::CanEdit,
     db, export,
-    github::{self, Auth},
+    github::{self, Auth, write},
     github_app::{self, Diagnosis, OPEN_SECTION_PR},
-    github_write::{Claim, Done},
     links, page, store, twir,
+    write_job::{Claim, Done},
 };
 
 // ---------- what the database knows ----------
@@ -401,20 +400,6 @@ fn mentions_twix(s: &str) -> bool {
 
 // ---------- GitHub ----------
 
-/// POSTs a git object as the editor; its sha.
-async fn create(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    body: &Value,
-) -> Result<String, String> {
-    let v: Value = github::write_json(http, Method::POST, url, token, body).await?;
-    v.get("sha")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| "GitHub's answer has no sha".to_string())
-}
-
 /// What `open` would write, from GitHub reads only.
 #[derive(Debug)]
 pub struct Prepared {
@@ -769,33 +754,30 @@ pub async fn open(
         ));
     }
 
-    let repo = format!("{api}/repos/{}", snap.target.repo());
+    let gh = write::Writer {
+        http,
+        api,
+        repo: snap.target.repo(),
+        token,
+    };
     let failed = Refused::Failed;
-    let body = json!({
-        "base_tree": p.base_tree,
-        "tree": [{ "path": snap.path(), "mode": "100644", "type": "blob", "content": p.final_content }],
-    });
-    let tree = create(http, &format!("{repo}/git/trees"), token, &body)
+    let tree = gh
+        .create_tree(&p.base_tree, &snap.path(), &p.final_content)
         .await
         .map_err(failed)?;
     let parents: Vec<&str> = std::iter::once(p.base_sha.as_str())
         .chain(p.merged.iter().map(|m| m.head.as_str()))
         .collect();
-    let body = json!({ "message": message, "tree": tree, "parents": parents });
-    let parent = create(http, &format!("{repo}/git/commits"), token, &body)
+    let parent = gh
+        .create_commit(&message, &tree, &parents)
         .await
         .map_err(failed)?;
-
-    let (method, url, body) = if p.branch_exists {
-        let url = format!("{repo}/git/refs/heads/{branch}");
-        (Method::PATCH, url, json!({ "sha": parent, "force": true }))
+    if p.branch_exists {
+        gh.force_branch(&branch, &parent).await
     } else {
-        let body = json!({ "ref": format!("refs/heads/{branch}"), "sha": parent });
-        (Method::POST, format!("{repo}/git/refs"), body)
-    };
-    github::write_json::<Value>(http, method, &url, token, &body)
-        .await
-        .map_err(failed)?;
+        gh.create_branch(&branch, &parent).await
+    }
+    .map_err(failed)?;
 
     let (pr, new_pr) = match (p.open_pr, &snap.target) {
         (Some(pr), _) => (pr, false),
@@ -811,22 +793,11 @@ pub async fn open(
             });
         }
         (None, Target::Upstream) => {
-            let body = json!({
-                "title": snap.title(),
-                "head": branch,
-                "base": p.default_branch,
-                "body": snap.body(),
-            });
-            let created: Value =
-                github::write_json(http, Method::POST, &format!("{repo}/pulls"), token, &body)
-                    .await
-                    .map_err(|error| Refused::PrFailed {
-                        error,
-                        head: parent.clone(),
-                    })?;
-            let pr: github::Pr =
-                serde_json::from_value(created).map_err(|e| Refused::PrFailed {
-                    error: e.to_string(),
+            let pr = gh
+                .open_pr(&snap.title(), &branch, &p.default_branch, &snap.body())
+                .await
+                .map_err(|error| Refused::PrFailed {
+                    error,
                     head: parent.clone(),
                 })?;
             (pr, true)
@@ -1238,7 +1209,7 @@ pub async fn finish(
     };
     drop(conn);
 
-    let http = github::write_client()?;
+    let http = write::client()?;
     // Detached, so a client disconnect can't drop it between writing and recording.
     let task = tokio::spawn({
         let (state, token, snap) = (state.clone(), token.to_string(), snap.clone());
@@ -1508,6 +1479,8 @@ Each submitted link should be of the form:
         fork_default: &'static str,
         /// Who opened `open_pr`.
         pr_author: &'static str,
+        /// Branch writes succeed, but GitHub's answer isn't the expected JSON.
+        garbled_ref: bool,
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -1533,6 +1506,7 @@ Each submitted link should be of the form:
                 fork: Fork::Ready,
                 fork_default: "main",
                 pr_author: "ed",
+                garbled_ref: false,
             }
         }
     }
@@ -1664,6 +1638,9 @@ Each submitted link should be of the form:
                 Json(json!({ "sha": format!("commit-{n}") })),
             )
                 .into_response(),
+            (&Method::POST, "/git/refs") | (&Method::PATCH, _) if mock.garbled_ref => {
+                (StatusCode::CREATED, "not json").into_response()
+            }
             (&Method::POST, "/git/refs") => (
                 StatusCode::CREATED,
                 Json(json!({ "ref": "x", "object": {} })),
@@ -1813,8 +1790,12 @@ Each submitted link should be of the form:
             .filter_map(|r| r.body.as_ref())
             .collect();
         assert_eq!(trees[0]["base_tree"], "tree-0");
-        assert_eq!(trees[0]["tree"][0]["path"], format!("draft/{FILE}"));
         let content = trees[0]["tree"][0]["content"].as_str().unwrap();
+        assert_eq!(
+            trees[0]["tree"],
+            json!([{ "path": format!("draft/{FILE}"), "mode": "100644", "type": "blob", "content": content }])
+        );
+        assert_eq!(commits[0]["tree"], "tree-1");
         assert_eq!(content, snapshot().apply(BASE).unwrap());
         assert!(!content.contains("denied.example"));
         assert!(content.contains("Each submitted link should be of the form"));
@@ -1825,15 +1806,27 @@ Each submitted link should be of the form:
             Some(json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": "commit-1" }))
         );
         assert_eq!(
-            w[3].body
-                .as_ref()
-                .map(|b| (&b["title"], &b["head"], &b["base"])),
-            Some((
-                &json!("Community updates for issue 682"),
-                &json!(BRANCH),
-                &json!("main")
-            ))
+            w[3].body,
+            Some(json!({
+                "title": "Community updates for issue 682",
+                "head": BRANCH,
+                "base": "main",
+                "body": snapshot().body(),
+            }))
         );
+    }
+
+    #[tokio::test]
+    async fn a_garbled_answer_to_a_branch_write_still_opens_the_pr() {
+        for branch_exists in [false, true] {
+            let mock = Mock {
+                branch_exists,
+                garbled_ref: true,
+                ..Default::default()
+            };
+            let (result, _log) = run(mock).await;
+            assert!(result.unwrap().new_pr, "branch_exists={branch_exists}");
+        }
     }
 
     #[tokio::test]

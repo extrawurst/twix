@@ -258,7 +258,7 @@ async fn installation(
     full_name: &str,
 ) -> anyhow::Result<(Vec<String>, Option<Install>)> {
     let owner = full_name.split_once('/').map_or("", |(o, _)| o);
-    let get = |url: String| github::request(http, reqwest::Method::GET, &url, Auth::User(token));
+    let get = |url: String| github::request(http, &url, Auth::User(token));
     let list: Installations = get(format!("{api}/user/installations?per_page=100"))
         .send()
         .await?

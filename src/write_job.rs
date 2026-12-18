@@ -36,7 +36,7 @@ impl Drop for Claim {
 }
 
 #[derive(Template)]
-#[template(path = "github_write_done.html")]
+#[template(path = "write_done.html")]
 pub struct Done {
     pub me: db::User,
     /// "PR #42" or "Section PR".

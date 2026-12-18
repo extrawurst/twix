@@ -6,6 +6,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{AppState, store::PrState};
 
+pub mod write;
+
 /// Base URL for calls that take it as a parameter, so tests can point them at a mock.
 pub const API: &str = "https://api.github.com";
 pub const DEFAULT_REPO: &str = "rust-lang/this-week-in-rust";
@@ -144,8 +146,44 @@ pub enum Auth<'a> {
     User(&'a str),
 }
 
+/// A GET. Writes are only in `write`; the one GraphQL read is `pr_history`.
+pub fn request(http: &reqwest::Client, url: &str, auth: Auth<'_>) -> reqwest::RequestBuilder {
+    build(http, reqwest::Method::GET, url, auth)
+}
+
+/// The PR history scan's one GraphQL read (parsed in `history`). The query is fixed here, so
+/// no caller can send a mutation.
+const PR_HISTORY_QUERY: &str = r"query($owner: String!, $name: String!, $cursor: String, $first: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: $first, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number state createdAt updatedAt mergedAt headRefName headRefOid
+        author { login }
+        mergedBy { login }
+        commits(first: 60) { totalCount nodes { commit { oid author { user { login } } } } }
+        tail: commits(last: 60) { nodes { commit { oid author { user { login } } } } }
+        comments(last: 3) { nodes { author { login } body } }
+      }
+    }
+  }
+}";
+
+/// A page of the TWIR repo's PRs, newest update first, after `cursor`.
+pub fn pr_history(
+    http: &reqwest::Client,
+    auth: Auth<'_>,
+    cursor: Option<&str>,
+    first: u32,
+) -> reqwest::RequestBuilder {
+    let body = serde_json::json!({ "query": PR_HISTORY_QUERY, "variables": {
+        "owner": owner(), "name": name(), "cursor": cursor, "first": first
+    } });
+    build(http, reqwest::Method::POST, &format!("{API}/graphql"), auth).json(&body)
+}
+
 /// Every GitHub API request goes through here (the OAuth code exchange in auth.rs aside).
-pub fn request(
+fn build(
     http: &reqwest::Client,
     method: reqwest::Method,
     url: &str,
@@ -166,15 +204,6 @@ fn base(http: &reqwest::Client, method: reqwest::Method, url: &str) -> reqwest::
     http.request(method, url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-}
-
-/// A client for writes: no redirects, so a write never lands anywhere but the URL that was checked.
-pub fn write_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent("twix")
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
 }
 
 // Below, errors are text for the editor: GitHub's status and message, or a URL-less network error.
@@ -212,7 +241,7 @@ pub async fn get_json<T: DeserializeOwned>(
     url: &str,
     auth: Auth<'_>,
 ) -> Result<T, String> {
-    let res = send(request(http, reqwest::Method::GET, url, auth)).await?;
+    let res = send(request(http, url, auth)).await?;
     res.json().await.map_err(net)
 }
 
@@ -222,10 +251,7 @@ pub async fn get_optional<T: DeserializeOwned>(
     url: &str,
     auth: Auth<'_>,
 ) -> Result<Option<T>, String> {
-    let res = request(http, reqwest::Method::GET, url, auth)
-        .send()
-        .await
-        .map_err(net)?;
+    let res = request(http, url, auth).send().await.map_err(net)?;
     if matches!(
         res.status(),
         reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNPROCESSABLE_ENTITY
@@ -241,29 +267,6 @@ pub async fn get_optional<T: DeserializeOwned>(
 /// For a `get_optional` that must find something.
 pub fn found<T>(v: Option<T>) -> Result<T, String> {
     v.ok_or_else(|| "404 Not Found".to_string())
-}
-
-/// Every write goes through here, always with the editor's own token.
-pub async fn write(
-    http: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    token: &str,
-    body: &serde_json::Value,
-) -> Result<reqwest::Response, String> {
-    send(request(http, method, url, Auth::User(token)).json(body)).await
-}
-
-/// `write`, parsing GitHub's JSON answer.
-pub async fn write_json<T: DeserializeOwned>(
-    http: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    token: &str,
-    body: &serde_json::Value,
-) -> Result<T, String> {
-    let res = write(http, method, url, token, body).await?;
-    res.json().await.map_err(net)
 }
 
 pub struct RepoInfo {
@@ -379,7 +382,7 @@ impl Pr {
 }
 
 fn get(state: &AppState, url: &str) -> reqwest::RequestBuilder {
-    request(&state.http, reqwest::Method::GET, url, Auth::Public)
+    request(&state.http, url, Auth::Public)
 }
 
 /// GET of public data, parsed as JSON.
