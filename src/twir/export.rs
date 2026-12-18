@@ -8,8 +8,8 @@ use axum::{
 };
 
 use crate::{
-    AppError, AppState, auth::SignedIn, db, page, section_pr, store, twir::CATEGORIES,
-    view::issue_label,
+    AppError, AppState, auth::SignedIn, db, page, pages::view::issue_label, prs::section_pr, store,
+    twir::CATEGORIES,
 };
 
 pub struct Entry<'a> {

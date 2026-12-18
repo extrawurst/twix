@@ -11,7 +11,7 @@
 {# Pill form of a record: just the accepted count, green from a 99% rate, orange below; details on hover/tap. #}
 {% macro record_short(r) -%}
 {%- if r.published == 0 && r.rejected == 0 -%}<span class="tip" tabindex="0" data-tip="{% if r.others.is_empty() %}Never published{% else %}{{ r.others }}{% endif %}">new</span>
-{%- else -%}<span class="tip {{ crate::view::rate_class(r.published, r.rejected) }}" tabindex="0" data-tip="{{ r.published }} published
+{%- else -%}<span class="tip {{ crate::pages::view::rate_class(r.published, r.rejected) }}" tabindex="0" data-tip="{{ r.published }} published
 {%- if r.rejected > 0 %} · {{ r.rejected }} rejected PR{% if r.rejected != 1 %}s{% endif %}{% endif %}
 {%- if let Some(l) = r.last %} · last {{ l.label }}{% endif %}
 {%- if !r.others.is_empty() %} · {{ r.others }}{% endif %}">{{ r.published }} accepted</span>
@@ -83,7 +83,7 @@
 {% macro submitter(login, r) -%}
 <span class="pill"><b><a href="/community/contributors/{{ login }}">@{{ login }}</a></b>
 {%- if r.accepted == 0 && r.rejected == 0 %} first contribution
-{%- else %} <span class="tip {{ crate::view::rate_class(r.accepted, r.rejected) }}" tabindex="0" data-tip="{{ r.accepted }} accepted · {{ r.rejected }} rejected PR{% if r.rejected != 1 %}s{% endif %}">{{ r.accepted }} accepted</span>{% endif %}</span>
+{%- else %} <span class="tip {{ crate::pages::view::rate_class(r.accepted, r.rejected) }}" tabindex="0" data-tip="{{ r.accepted }} accepted · {{ r.rejected }} rejected PR{% if r.rejected != 1 %}s{% endif %}">{{ r.accepted }} accepted</span>{% endif %}</span>
 {%- endmacro %}
 
 {# Shared by draft items and PR links on the draft page; `v` is the row's view. #}

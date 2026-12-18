@@ -15,15 +15,15 @@ use crate::{
     AppError, AppState, auth,
     auth::CanEdit,
     db::{self, text_enum},
+    github::app::CLOSE_PRS,
     github::{self, Auth, write},
-    github_app::{self, CLOSE_PRS},
     page,
+    prs::write_job::{Claim, Done},
     store::{self, PrState},
-    write_job::{Claim, Done},
 };
 
-const ACCEPTED: &str = include_str!("../responses/accepted.md");
-const NOT_ACCEPTED: &str = include_str!("../responses/not-accepted.md");
+const ACCEPTED: &str = include_str!("../../responses/accepted.md");
+const NOT_ACCEPTED: &str = include_str!("../../responses/not-accepted.md");
 
 text_enum! {
     /// The standard reply, as stored in `pr_closures.response` and sent by the form.
@@ -286,7 +286,7 @@ pub async fn confirm(
         .await?
         .into_iter()
         .next();
-    let app_can_close = github_app::last_check_allows(&mut conn, &CLOSE_PRS).await?;
+    let app_can_close = github::app::last_check_allows(&mut conn, &CLOSE_PRS).await?;
     let is_section = store::is_section_pr(&mut conn, number).await?;
     drop(conn);
 
@@ -388,7 +388,7 @@ pub async fn start(
         return Ok((StatusCode::BAD_REQUEST, "Reload the page and try again.").into_response());
     }
     let mut conn = state.pool.get().await?;
-    if !github_app::last_check_allows(&mut conn, &CLOSE_PRS).await? {
+    if !github::app::last_check_allows(&mut conn, &CLOSE_PRS).await? {
         return Ok((
             StatusCode::CONFLICT,
             done(&me, number, "warn", NO_APP.into(), None),
@@ -611,7 +611,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::github_mock::{self, Request, not_found, writes};
+    use crate::github::mock::{Request, not_found, writes};
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const TOKEN: &str = "user-token";
@@ -658,7 +658,7 @@ mod tests {
             }))
             .into_response(),
             (&Method::GET, PR_PATH) => {
-                let mut pr = github_mock::pr(42);
+                let mut pr = github::mock::pr(42);
                 pr["state"] = json!(mock.state);
                 pr["head"]["sha"] = json!(mock.sha);
                 pr["base"]["repo"]["full_name"] = json!(mock.repo);
@@ -700,7 +700,7 @@ mod tests {
     }
 
     async fn run(mock: Mock, number: i32) -> (Result<Outcome, Refused>, Vec<Request>) {
-        let (api, log) = github_mock::serve(move |r, _| respond(&mock, r)).await;
+        let (api, log) = github::mock::serve(move |r, _| respond(&mock, r)).await;
         let http = reqwest::Client::new();
         let result = close(&http, &api, TOKEN, "editor", number, Kind::Accepted, SHA).await;
         let log = log.lock().unwrap().clone();
@@ -851,7 +851,7 @@ mod tests {
             ..Default::default()
         };
         let (result, log) = run(mock, 42).await;
-        let pr_url = github_mock::pr(42)["html_url"]
+        let pr_url = github::mock::pr(42)["html_url"]
             .as_str()
             .unwrap()
             .to_string();

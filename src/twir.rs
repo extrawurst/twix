@@ -2,6 +2,10 @@
 
 use chrono::NaiveDate;
 
+pub mod export;
+pub mod git;
+pub mod import;
+
 /// The categories of "Updates from Rust Community", in issue order.
 pub const CATEGORIES: &[&str] = &[
     "Official",

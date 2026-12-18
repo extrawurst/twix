@@ -18,7 +18,7 @@
 {% if markdown.is_empty() %}
 <section class="card"><p class="muted">Nothing to export: neither the <a href="/community">draft</a> nor open contributor PRs have links nobody denied.</p></section>
 {% else %}
-<pre id="markdown" class="export">{% for line in crate::export::highlight(markdown) %}{% for s in line %}{% if s.class.is_empty() %}{{ s.text }}{% else %}<span class="{{ s.class }}">{{ s.text }}</span>{% endif %}{% endfor %}
+<pre id="markdown" class="export">{% for line in crate::twir::export::highlight(markdown) %}{% for s in line %}{% if s.class.is_empty() %}{{ s.text }}{% else %}<span class="{{ s.class }}">{{ s.text }}</span>{% endif %}{% endfor %}
 {% endfor %}</pre>
 {% endif %}
 {% endblock %}

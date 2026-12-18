@@ -20,8 +20,8 @@ mod tests {
     /// A new table means the guide's data model needs an update.
     #[test]
     fn guide_covers_every_table() {
-        let guide = include_str!("../templates/guide.html");
-        for line in include_str!("schema.rs").lines() {
+        let guide = include_str!("../../templates/guide.html");
+        for line in include_str!("../schema.rs").lines() {
             if let Some((table, _)) = line.strip_prefix("    ").and_then(|l| l.split_once(" (")) {
                 assert!(
                     guide.contains(table),

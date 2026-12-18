@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}twix{% endblock %}</title>
   <link rel="icon" type="image/png" href="/static/logo.png">
-  <link rel="stylesheet" href="/static/app.css?v={{ crate::assets::CSS_VERSION }}">
-  <script src="/static/app.js?v={{ crate::assets::JS_VERSION }}" defer></script>
+  <link rel="stylesheet" href="/static/app.css?v={{ crate::pages::assets::CSS_VERSION }}">
+  <script src="/static/app.js?v={{ crate::pages::assets::JS_VERSION }}" defer></script>
   {% block head %}{% endblock %}
 </head>
 <body>

@@ -26,7 +26,7 @@
     <td><a href="/community/domains/{{ r.domain }}">{{ r.domain }}</a></td>
     <td class="num">{{ r.published }}</td>
     <td class="num">{% if r.rejected > 0 %}<span class="rejected">{{ r.rejected }}</span>{% else %}<span class="muted">0</span>{% endif %}</td>
-    <td class="num">{% if let Some(x) = r.rate %}<span class="{{ crate::view::rate_class(r.published, r.rejected) }}">{{ x }}</span>{% else %}<span class="muted">–</span>{% endif %}</td>
+    <td class="num">{% if let Some(x) = r.rate %}<span class="{{ crate::pages::view::rate_class(r.published, r.rejected) }}">{{ x }}</span>{% else %}<span class="muted">–</span>{% endif %}</td>
     <td class="num">{% call m::num(r.in_draft) %}{% endcall %}</td>
     <td class="num">{% if r.authors > 0 %}{{ r.authors }}{% else %}<span class="muted">–</span>{% endif %}</td>
     <td class="muted">{% if let Some(l) = r.last %}{{ l }}{% else %}–{% endif %}</td>

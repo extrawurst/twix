@@ -13,8 +13,8 @@ use crate::{
     AppError, AppState,
     auth::SignedIn,
     db, page,
+    pages::view::{self, Record, Tab, issue_label, item_link},
     store::{self, HistoryBy, HistoryKind, HistoryRow},
-    view::{self, Record, Tab, issue_label, item_link},
 };
 
 const LIMIT: i64 = 300;

@@ -11,7 +11,7 @@ on a fork.
 ### Closing a PR
 
 A comment, then a close, on a pull request. Both writes are in one function, `close` in
-`src/close_pr.rs`, and run only:
+`src/prs/close_pr.rs`, and run only:
 
 1. after an editor picks a standard reply on a confirm page and signs in with GitHub again;
 2. for a PR twix lists as a community-link PR (`store::pr_is_known`), never twice at once;
@@ -26,7 +26,7 @@ earlier reply. The client follows no redirects (`github::write::client`). The te
 ### The section PR
 
 Git objects, one branch and one PR that set the draft file's community section to the export. All
-writes are in one function, `open` in `src/section_pr.rs`:
+writes are in one function, `open` in `src/prs/section_pr/open.rs`:
 
 - one tree and one commit (`POST /git/trees`, `POST /git/commits`), the editor's own, that
   change only `draft/{the draft file}`. Its parents are the default branch's head and the head
@@ -74,10 +74,10 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
   database or a cookie, and never logged. It stays in memory for that one request, or for the
   background job it starts.
 - **Used for**, depending on why you signed in: `GET /user` to identify you, then one of:
-  - the GitHub App check (`github_app::diagnose`, `github_app::fork_missing`): which
+  - the GitHub App check (`github::app::diagnose`, `github::app::fork_missing`): which
     installations of the app you can see, and whether your fork can take the section branch;
   - one PR close (`close_pr::close`): the requests above, and nothing else;
-  - one section PR (`section_pr::open`): the requests above plus the reads they're built from.
+  - one section PR (`open` in `section_pr/open.rs`): the requests above plus the reads they're built from.
     Through a fork, your token only reads the fork (`GET /repos/{fork}`, `/user/installations`)
     and writes to it; the TWIR repo is read with the server token, or without one when
     `GITHUB_TOKEN` is unset (GitHub then allows 60 requests an hour);
@@ -89,7 +89,7 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
   is one of the functions in `src/github/write.rs` (create a tree, a commit or a branch,
   force-move a branch, open a PR, comment, close a PR), each sent with your token. They run
   only through a `write::Writer`, which is built in two places, `close_pr::close` and
-  `section_pr::open`: `grep -rn "write::Writer" src`.
+  `open` in `section_pr/open.rs`: `grep -rn "write::Writer" src`.
 - The optional server `GITHUB_TOKEN` (`Auth::Public`) is only sent with reads of public data, to
   raise rate limits: GET requests such as the section PR preview and its `GET /users/{login}`
   lookups, and the GraphQL reads of the PR history scan that starts on its own when a section
@@ -137,20 +137,20 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 
 ## Untrusted input
 
-- **PR content** is fetched with git into a bare repo (`src/git.rs`) and never checked out. twix
+- **PR content** is fetched with git into a bare repo (`src/twir/git.rs`) and never checked out. twix
   only reads the lines that commits added (`git log -p`). git runs with timeouts and never
   prompts for credentials.
 - **Section PR**: contributor commit messages and authors are read from GitHub and copied
   verbatim into the new commits; the preview shows them escaped like everything else.
 - **Markdown parsing**: lines over 2000 bytes or containing NUL are ignored (`twir::item_line`).
-  At most 50 links are taken from one open PR (`src/open_prs.rs`).
+  At most 50 links are taken from one open PR (`src/prs/open_prs.rs`).
 - **URLs**: every link URL that twix stores went through `links::parse`, which only accepts
   http(s). The other stored URL, `pr_closures.comment_url`, comes from GitHub's API response.
 - **HTML**: askama templates escape everything. The one `|safe` (`templates/submit.html`)
   inserts a fragment that askama rendered itself.
 - **SQL**: values are always bound. SQL built with `format!` only interpolates compile-time
   constants (see the header of `src/store/credit.rs`).
-- **Link fetching** (`src/fetch.rs`): to read a submitted link's title, twix fetches it, but only
+- **Link fetching** (`src/links/fetch.rs`): to read a submitted link's title, twix fetches it, but only
   from public IP addresses, on ports 80 and 443, through http(s), with no proxy. The check runs
   on DNS answers and on every redirect hop, with at most 10 redirects, a 10 s timeout and
   1.5 MiB read.
@@ -175,8 +175,9 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 1. `src/main.rs`: routes, the `PUBLIC` list, `guard`.
 2. `src/auth.rs`: sign-in, sessions, role extractors.
 3. `src/github.rs` and `src/github/write.rs`: `request`, `Auth`, and every write.
-4. `src/close_pr.rs` and `src/section_pr.rs`: `close` and `open`, the only writes.
-5. `src/fetch.rs` and `src/git.rs`: where outside content comes in.
+4. `src/prs/close_pr.rs` and `src/prs/section_pr/open.rs`: `close` and `open`, the only callers
+   of those writes.
+5. `src/links/fetch.rs` and `src/twir/git.rs`: where outside content comes in.
 6. `src/store/credit.rs`: the SQL that decides credit.
 
 ## Reporting a vulnerability
