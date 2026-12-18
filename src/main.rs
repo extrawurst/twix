@@ -11,7 +11,6 @@ mod github;
 mod github_app;
 #[cfg(test)]
 mod github_mock;
-mod github_write;
 mod guide;
 mod history;
 mod import;
@@ -29,6 +28,7 @@ mod suggest;
 mod twir;
 mod users;
 mod view;
+mod write_job;
 
 use std::sync::Arc;
 

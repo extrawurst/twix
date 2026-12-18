@@ -10,17 +10,16 @@ use axum::{
 };
 use axum_extra::extract::PrivateCookieJar;
 use serde::Deserialize;
-use serde_json::json;
 
 use crate::{
     AppError, AppState, auth,
     auth::CanEdit,
     db::{self, text_enum},
-    github::{self, Auth},
+    github::{self, Auth, write},
     github_app::{self, CLOSE_PRS},
-    github_write::{Claim, Done},
     page,
     store::{self, PrState},
+    write_job::{Claim, Done},
 };
 
 const ACCEPTED: &str = include_str!("../responses/accepted.md");
@@ -197,32 +196,28 @@ pub async fn close(
         return Err(Refused::NoAccess);
     }
 
+    let gh = write::Writer {
+        http,
+        api,
+        repo: github::repo(),
+        token,
+    };
     let earlier = earlier_reply(http, api, token, number, login, pr.author())
         .await
         .map_err(Refused::Lookup)?;
     let comment_url = match earlier {
         Some(url) => url,
         None => {
-            let comments = format!("{api}/repos/{}/issues/{number}/comments", github::repo());
-            let body = json!({ "body": kind.render(pr.author()) });
-            let res = github::write(http, reqwest::Method::POST, &comments, token, &body)
+            let text = kind.render(pr.author());
+            gh.comment(number, &text)
                 .await
-                .map_err(Refused::CommentFailed)?;
-            #[derive(Deserialize)]
-            struct Posted {
-                html_url: String,
-            }
-            // Posted at this point, even if the answer doesn't parse.
-            res.json::<Posted>()
-                .await
-                .map_or_else(|_| pr.html_url.clone(), |c| c.html_url)
+                .map_err(Refused::CommentFailed)?
+                .unwrap_or_else(|| pr.html_url.clone())
         }
     };
 
-    let url = format!("{api}/repos/{}/pulls/{number}", github::repo());
-    let body = json!({ "state": "closed" });
-    match github::write(http, reqwest::Method::PATCH, &url, token, &body).await {
-        Ok(_) => Ok(Outcome::Closed { comment_url }),
+    match gh.close_pr(number).await {
+        Ok(()) => Ok(Outcome::Closed { comment_url }),
         Err(error) => Err(Refused::CloseFailed { comment_url, error }),
     }
 }
@@ -439,7 +434,7 @@ pub async fn finish(
     }
     drop(conn);
 
-    let http = github::write_client()?;
+    let http = write::client()?;
     // Detached, so a client disconnect can't drop it between closing and recording.
     let task = tokio::spawn({
         let (state, token) = (state.clone(), token.to_string());
@@ -629,6 +624,8 @@ mod tests {
         repo: &'static str,
         sha: &'static str,
         comment_status: StatusCode,
+        /// The comment posts, but GitHub's answer isn't the expected JSON.
+        garbled_comment: bool,
         close_status: StatusCode,
         /// A standard reply already on the PR, by this login.
         replied_by: Option<&'static str>,
@@ -643,6 +640,7 @@ mod tests {
                 repo: "rust-lang/this-week-in-rust",
                 sha: SHA,
                 comment_status: StatusCode::CREATED,
+                garbled_comment: false,
                 close_status: StatusCode::OK,
                 replied_by: None,
                 permissions: json!({ "admin": false, "maintain": false, "push": false, "triage": true, "pull": true }),
@@ -680,6 +678,9 @@ mod tests {
                     }));
                 }
                 Json(comments).into_response()
+            }
+            (&Method::POST, COMMENTS_PATH) if mock.garbled_comment => {
+                (StatusCode::CREATED, "not json").into_response()
             }
             (&Method::POST, COMMENTS_PATH) => (
                 mock.comment_status,
@@ -841,6 +842,26 @@ mod tests {
         let w = writes(&log);
         assert_eq!(w.len(), 1, "{log:?}");
         assert_eq!(w[0].method, Method::POST);
+    }
+
+    #[tokio::test]
+    async fn garbled_comment_answer_still_closes_and_links_the_pr() {
+        let mock = Mock {
+            garbled_comment: true,
+            ..Default::default()
+        };
+        let (result, log) = run(mock, 42).await;
+        let pr_url = github_mock::pr(42)["html_url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            result,
+            Ok(Outcome::Closed {
+                comment_url: pr_url
+            })
+        );
+        assert_eq!(writes(&log).len(), 2);
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ A comment, then a close, on a pull request. Both writes are in one function, `cl
 4. if the editor's own GitHub account has triage, push, maintain or admin access to the repo.
 
 The comment goes first and the close only follows if it worked. A retry reuses the editor's
-earlier reply. The client follows no redirects (`github::write_client`). The texts are in
+earlier reply. The client follows no redirects (`github::write::client`). The texts are in
 `responses/`.
 
 ### The section PR
@@ -82,9 +82,14 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
     and writes to it; the TWIR repo is read with the server token, or without one when
     `GITHUB_TOKEN` is unset (GitHub then allows 60 requests an hour);
   - an admin's PR history scan (`history::graphql_page`): GraphQL reads of the repo's PRs.
-- Every GitHub API request goes through `github::request`. `Auth::User` marks the ones that
-  carry your token: `grep -rn "Auth::User" src`. Every write goes through `github::write`,
-  which always sends your token; `grep -rn "github::write" src` lists them.
+- Every GitHub API request is built in `src/github.rs` or its `write` module (the OAuth sign-in
+  exchange aside). Outside `write`, it only offers GETs (`github::request`) and one GraphQL read
+  whose query is fixed there (`github::pr_history`).
+  `Auth::User` marks the requests that carry your token: `grep -rn "Auth::User" src`. Every write
+  is one of the functions in `src/github/write.rs` (create a tree, a commit or a branch,
+  force-move a branch, open a PR, comment, close a PR), each sent with your token. They run
+  only through a `write::Writer`, which is built in two places, `close_pr::close` and
+  `section_pr::open`: `grep -rn "write::Writer" src`.
 - The optional server `GITHUB_TOKEN` (`Auth::Public`) is only sent with reads of public data, to
   raise rate limits: GET requests such as the section PR preview and its `GET /users/{login}`
   lookups, and the GraphQL reads of the PR history scan that starts on its own when a section
@@ -169,7 +174,7 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 
 1. `src/main.rs`: routes, the `PUBLIC` list, `guard`.
 2. `src/auth.rs`: sign-in, sessions, role extractors.
-3. `src/github.rs`: `request`, `Auth` and `write`.
+3. `src/github.rs` and `src/github/write.rs`: `request`, `Auth`, and every write.
 4. `src/close_pr.rs` and `src/section_pr.rs`: `close` and `open`, the only writes.
 5. `src/fetch.rs` and `src/git.rs`: where outside content comes in.
 6. `src/store/credit.rs`: the SQL that decides credit.

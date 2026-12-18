@@ -126,14 +126,9 @@ struct GithubAccount {
 /// None when GitHub has no such account.
 async fn lookup(state: &AppState, handle: &str) -> anyhow::Result<Option<GithubAccount>> {
     let url = format!("{}/users/{handle}", github::API);
-    let res = github::request(
-        &state.http,
-        reqwest::Method::GET,
-        &url,
-        github::Auth::Public,
-    )
-    .send()
-    .await?;
+    let res = github::request(&state.http, &url, github::Auth::Public)
+        .send()
+        .await?;
     if res.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
