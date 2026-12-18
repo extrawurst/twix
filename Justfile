@@ -62,8 +62,9 @@ role handle role:
     #!/usr/bin/env bash
     set -euo pipefail
     set -a; source .env; set +a
-    psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -v handle="{{ lowercase(handle) }}" -v role="{{ role }}" \
-      -c "INSERT INTO users (github_login, role) VALUES (:'handle', :'role') ON CONFLICT (github_login) DO UPDATE SET role = EXCLUDED.role RETURNING github_login, role;"
+    # Via stdin: psql doesn't expand :'handle' in -c.
+    echo "INSERT INTO users (github_login, role) VALUES (:'handle', :'role') ON CONFLICT (github_login) DO UPDATE SET role = EXCLUDED.role RETURNING github_login, role;" \
+      | psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -v handle="{{ lowercase(handle) }}" -v role="{{ role }}"
 
 # PR history scan from the CLI with your gh login (the Admin page does the same in the app)
 scan-prs *args:

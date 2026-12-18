@@ -111,7 +111,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
 
     <ul>
       <li>Vote ✓ or ✗. Click it again to take it back.</li>
-      <li>A link makes it into the export <b>unless someone denied it</b>: one ✗ is enough. Links nobody voted on are exported too, including links from contributor PRs that are still open (closing those can come later). Once the section PR merges and the PR scan has run (on its own with the server token, else an admin's), they count as approved by whoever opened it, unless an earlier merged PR already carried them. A link already in a published issue isn't exported again.</li>
+      <li>A link makes it into the export <b>unless someone denied it</b>: one ✗ is enough. Links nobody voted on are exported too, including links from contributor PRs that are still open (closing those can come later). Once the section PR merges and the PR scan has run (on its own with the server token, else an admin's), they count as approved by whoever opened it, unless an earlier merged PR already carried them. A PR link that's already in a published issue isn't exported again.</li>
       <li>Only votes of current editors and admins count. Votes of deactivated users and of readers stay stored but don't count, and aren't carried over.</li>
       <li>You can vote on PR links before they're merged, and the votes carry over.</li>
       <li>The <b>▾</b> at the start of a card's bar folds the card down to its bar, titles and the ✓/✗ marks, only for you. Nobody else sees it and it counts for nothing. <b>▸</b> opens it again and keeps your vote, so you can change it. On a PR card it covers all the PR's links. Voting collapses the entry for you too; a PR card folds once all its links are collapsed. When a PR is merged or closed as accepted, your collapse moves to the draft entry along with your vote.</li>
@@ -207,8 +207,8 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     </div>
     </figure>
     <ul>
-      <li><b>Accepted</b> adds the PR's links to the current draft, submitted by you, with their votes. Links already there stay as they are; links already in another issue aren't added again.</li>
-      <li><b>If something fails:</b> a failed reply leaves the PR open; a failed close after the reply is posted tells you to close it by hand.</li>
+      <li><b>Accepted</b> adds the PR's links to the current draft, submitted by you, with their votes. Links already there stay as they are and get the PR's votes; links already in another issue aren't added again.</li>
+      <li><b>If something fails:</b> a failed reply leaves the PR open; after a failed close the reply is already posted: close the PR by hand, or try again here, which reuses your reply.</li>
       <li><b>Recorded</b> in <code>pr_closures</code> and listed on the Draft page for a week.</li>
       <li><b>The replies</b> are <code>responses/accepted.md</code> and <code>responses/not-accepted.md</code>: change them with a PR. <code>{author}</code> is the PR author; they must not mention twix (a test checks).</li>
     </ul>
@@ -220,7 +220,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
   <div class="layer-body">
     <p>Instead of pasting the export, open it as a PR. <b>Preview section PR</b> on the Draft page shows the diff, the commit with the contributor PRs it merges in, and the links nobody voted on yet. Nothing is written before you confirm.
     It needs the GitHub App with <b>Contents</b> and <b>Pull requests: read &amp; write</b>; the home page shows whether it has them.
-    Until then, the branch goes to <b>your fork</b> instead: fork the repo under your account (keep its name) and install the app on just that fork. twix pushes the branch there and links you to GitHub's page for opening the PR, already filled in; Open it right away: twix picks the PR up once you've opened it, and only then locks voting. If you push to that branch yourself (or use GitHub's "Update branch"), twix no longer picks the PR up; preview and push again instead. The home page shows whether your fork is ready.</p>
+    Until then, the branch goes to <b>your fork</b> instead: fork the repo under your account (keep its name) and install the app on just that fork. twix pushes the branch there and links you to GitHub's page for opening the PR, already filled in; Open it right away: twix picks the PR up once you've opened it, and only then locks voting. If you push to that branch yourself (or use GitHub's "Update branch"), twix no longer picks the PR up and won't overwrite the branch; delete the branch, then preview and push again. The home page shows whether your fork is ready.</p>
     <figure>
     <div class="diagram">
 <svg class="dg" viewBox="0 0 950 300" role="img" aria-labelledby="spr-title">
@@ -279,7 +279,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
       <li><b>Contributor PRs are merged in, not copied</b>, like <code>tools/submerge</code> in the TWIR repo: your commit's parents are <code>main</code> plus each open contributor PR whose links are all in the section and that only adds its links to this draft file, so their own commits come along and GitHub marks those PRs merged once the section PR merges. Any other open contributor PR (a denied link, other changes, another file or branch) isn't merged in, since nothing else it changed would make it; the preview lists those to close by hand. The section PR must be merged with a merge commit, not squashed or rebased.</li>
       <li><b>Only its own branch:</b> twix force-updates <code>community-updates-&lt;issue&gt;</code>, and only if its head is still twix's last push. If anyone else pushed to it, twix stops.</li>
       <li><b>Afterwards:</b> the PR is recorded in <code>section_prs</code>. Once it merges, a PR scan runs and credits the links nobody voted on to whoever opened it, like any editor's batch PR, unless an earlier merged PR already carried them.</li>
-      <li><b>Voting</b> is locked while it's open, and also while an editorial PR is open (see <i>Editors on GitHub</i>).</li>
+      <li><b>Voting</b> is locked while it's open and stays locked once it merges; closing it unmerged opens voting again. It's also locked while an editorial PR is open (see <i>Editors on GitHub</i>). Submitting and editing links still work.</li>
       <li><b>Safety:</b> a fresh GitHub sign-in, your push access checked, nothing written if anything changed since the preview, one run at a time. Nothing mentions twix; GitHub shows our app's badge.</li>
     </ul>
   </div>
@@ -298,8 +298,8 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     <h3>Editors on GitHub</h3>
     <p>To tell editors' PRs from contributors' PRs, twix uses two definitions:</p>
     <ul>
-      <li><b>For history and credit:</b> an editor is anyone who merged a community PR or made a commit adding more than 5 links. The user list here isn't used, since it only covers today.</li>
-      <li><b>For open PRs:</b> an editor is anyone who merged a community PR, or is an active editor or admin here. An open PR of theirs adding more than one link is an <b>editorial PR</b>. Its links aren't contributor proposals, it locks voting, and twix won't open a section PR while it's open.</li>
+      <li><b>For history and credit:</b> an editor is anyone who ever merged a community PR, plus the editors and admins here, deactivated ones included. A commit adding more than 5 links doesn't make someone an editor; contributors send those too.</li>
+      <li><b>For open PRs:</b> an editor is anyone who merged a community PR, or is an active editor or admin here. An open PR of theirs adding more than one link is an <b>editorial PR</b>. Its links aren't contributor proposals. If it adds links to the current draft, it locks voting and twix won't open a section PR while it's open.</li>
     </ul>
   </div>
 </details>
@@ -437,8 +437,8 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
           <h3><span class="num">1</span> Repo import</h3>
           <ul>
             <li>Reads the published issues (<code>content/</code>) and the current draft (<code>draft/</code>) into <code>issues</code> and <code>items</code>.</li>
-            <li>Runs whenever the <code>draft/</code> folder changes. Checking for changes is cheap, because GitHub answers “nothing changed” and the database stays asleep. Admins can also start it by hand.</li>
-            <li>Never deletes anything. Once an issue is out, links missing from its markdown get marked <code>dropped</code>.</li>
+            <li>Runs when the <code>draft/</code> folder changed, checked at every open PR sync, and once after a restart. Checking for changes is cheap, because GitHub answers “nothing changed” and the database stays asleep. Admins can also start it by hand.</li>
+            <li>Never deletes anything. When the import first sees an issue published, links missing from its markdown get marked <code>dropped</code>.</li>
             <li>Except links submitted here after the links of the issue's merged section PR were read: those couldn't be in it, so once the next draft is there they move to it with their votes. Not ones with a ✗.</li>
           </ul>
         </section>
@@ -464,9 +464,9 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
         <section class="card">
           <h3><span class="num">4</span> PR history scan</h3>
           <ul>
-            <li>Admins can start it with their GitHub sign-in, which is only kept in memory for that run. It also runs on its own, with the server's read-only token, when a section PR merges, and again on later syncs until one succeeds. Never before an admin's first scan, which reads every PR.</li>
+            <li>Admins can start it with their GitHub sign-in, which is only kept in memory for that run. It also runs on its own, with the server's read-only token, when a section PR merges; a failed one is retried hourly until one succeeds. Never before an admin's first scan, which reads every PR.</li>
             <li>Fetches every PR branch ever opened and reads which links each commit added (a PR's first and last 60 commits). The section commit twix pushed, or the head of a merged <code>community-updates-…</code> branch twix didn't record, is read against <code>main</code>, its first parent; other merge commits add nothing.</li>
-            <li>Stores who proposed what (and in which commit), how the PR ended, who merged it and when, and the last editor comment in <code>pr_submissions</code>.</li>
+            <li>Stores who proposed what (and in which commit), how the PR ended, who merged it and when, and for closed PRs the last comment that isn't the author's or a bot's (usually the editor's reason) in <code>pr_submissions</code>.</li>
             <li>A commit that adds more than 5 links is treated as collecting links in bulk rather than a suggestion, and gets flagged <code>bulk</code>.</li>
           </ul>
         </section>
@@ -589,7 +589,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
   <text class="s" x="230" y="630">same link or PR, no foreign key</text>
 </svg>
     </div>
-    <figcaption>This only shows the important columns. <code>url_key</code> is the URL cleaned up so duplicates are easy to spot. PR data is matched to links through it instead of a foreign key, because a PR can propose a link that never makes it into an issue. The database also checks that <code>role</code>, <code>verdict</code>, <code>pr_state</code> and <code>response</code> only hold known values, and that <code>deactivated_at</code>/<code>_by</code> and <code>edited_at</code>/<code>_by</code> are set together.<span class="scroll-hint"> Scroll sideways to see all of it.</span></figcaption>
+    <figcaption>This only shows the important columns. <code>url_key</code> is the URL cleaned up so duplicates are easy to spot. PR data is matched to links through it instead of a foreign key, because a PR can propose a link that never makes it into an issue. The database also checks that <code>role</code>, <code>verdict</code>, <code>pr_state</code>, <code>state</code> and <code>response</code> only hold known values, and that <code>deactivated_at</code>/<code>_by</code> and <code>edited_at</code>/<code>_by</code> are set together.<span class="scroll-hint"> Scroll sideways to see all of it.</span></figcaption>
     </figure>
   </div>
 </details>
@@ -661,7 +661,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     </figure>
     <ul>
       <li><b>Deploys</b> happen on every push to <code>master</code>. CI runs fmt, clippy and the tests (the database ones against a throwaway Postgres), builds a Docker image, pushes it to ghcr.io and restarts twix on our small k3s cluster.</li>
-      <li><b>Secrets</b> live in the cluster, never in the repo.</li>
+      <li><b>Secrets</b> live in the cluster, and the deploy key in GitHub's <code>production</code> environment, never in the repo.</li>
       <li>The <b>database</b> is Neon's serverless Postgres, which sleeps when nobody uses it. We try not to wake it up, so the landing page only touches it for signed-in visitors and the GitHub checks skip it when nothing changed. Prometheus counters on a cluster-only port show how often twix still reaches it.</li>
       <li><b>Sign-in</b> goes through GitHub. Removing someone from twix takes effect right away. Signing out signs you out on every device.</li>
       <li><b>Closing PRs</b> needs our GitHub App to have the <b>Pull requests: read &amp; write</b> permission and to be installed on <code>rust-lang/this-week-in-rust</code>.
