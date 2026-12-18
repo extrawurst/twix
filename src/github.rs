@@ -76,6 +76,23 @@ fn set_token_rejected(why: Option<String>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = why;
 }
 
+/// GitHub's text for a 401 to a request sent with `auth`. When that request carried the server
+/// token, it's marked rejected right away instead of at the next token check.
+/// `token_sent`: whether the request carried the server token.
+pub async fn unauthorized(auth: Auth<'_>, token_sent: bool, res: reqwest::Response) -> String {
+    let why = describe(res).await;
+    if blames_server_token(auth, token_sent) {
+        tracing::error!(%why, "GitHub rejects GITHUB_TOKEN; reading without it");
+        set_token_rejected(Some(why.clone()));
+    }
+    why
+}
+
+/// Once rejected the token isn't sent, so a later 401 mustn't replace GitHub's reason.
+fn blames_server_token(auth: Auth<'_>, token_sent: bool) -> bool {
+    matches!(auth, Auth::Public) && token_sent
+}
+
 /// The read-only token for public reads, unless GitHub rejected it.
 pub fn token() -> Option<String> {
     configured_token().filter(|_| token_rejected().is_none())
@@ -172,17 +189,20 @@ const PR_HISTORY_QUERY: &str = r"query($owner: String!, $name: String!, $cursor:
   }
 }";
 
-/// A page of the TWIR repo's PRs, newest update first, after `cursor`.
+/// A page of the TWIR repo's PRs, newest update first, after `cursor`, and whether the request
+/// carries the server token (for `unauthorized`).
 pub fn pr_history(
     http: &reqwest::Client,
     auth: Auth<'_>,
     cursor: Option<&str>,
     first: u32,
-) -> reqwest::RequestBuilder {
+) -> (reqwest::RequestBuilder, bool) {
     let body = serde_json::json!({ "query": PR_HISTORY_QUERY, "variables": {
         "owner": owner(), "name": name(), "cursor": cursor, "first": first
     } });
-    build(http, reqwest::Method::POST, &format!("{API}/graphql"), auth).json(&body)
+    let (req, token_sent) =
+        build_noting_token(http, reqwest::Method::POST, &format!("{API}/graphql"), auth);
+    (req.json(&body), token_sent)
 }
 
 /// Every GitHub API request goes through here (the OAuth code exchange in auth.rs aside).
@@ -192,14 +212,24 @@ fn build(
     url: &str,
     auth: Auth<'_>,
 ) -> reqwest::RequestBuilder {
+    build_noting_token(http, method, url, auth).0
+}
+
+/// `build`, plus whether it attached the server token.
+fn build_noting_token(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    auth: Auth<'_>,
+) -> (reqwest::RequestBuilder, bool) {
     let req = base(http, method, url);
     match auth {
         // The server token lifts the 60 requests/hour limit for unauthenticated calls.
         Auth::Public => match token() {
-            Some(token) => req.bearer_auth(token),
-            None => req,
+            Some(token) => (req.bearer_auth(token), true),
+            None => (req, false),
         },
-        Auth::User(token) => req.bearer_auth(token),
+        Auth::User(token) => (req.bearer_auth(token), false),
     }
 }
 
@@ -431,13 +461,20 @@ mod tests {
     use serde_json::json;
 
     use super::mock;
-    use super::{TokenAnswer, token_answer};
+    use super::{Auth, TokenAnswer, blames_server_token, token_answer};
 
     async fn answer(respond: fn() -> Response) -> (TokenAnswer, Option<String>) {
         let (api, log) = mock::serve(move |_, _| respond()).await;
         let answer = token_answer(&reqwest::Client::new(), &api, "t0ken").await;
         let auth = log.lock().unwrap()[0].auth.clone();
         (answer, auth)
+    }
+
+    #[test]
+    fn only_a_401_on_the_sent_server_token_rejects_it() {
+        assert!(blames_server_token(Auth::Public, true));
+        assert!(!blames_server_token(Auth::Public, false));
+        assert!(!blames_server_token(Auth::User("u"), true));
     }
 
     #[tokio::test]

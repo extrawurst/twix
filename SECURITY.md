@@ -77,7 +77,8 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
   - the GitHub App check (`github::app::diagnose`, `github::app::fork_missing`): which
     installations of the app you can see, and whether your fork can take the section branch;
   - one PR close (`close_pr::close`): the requests above, and nothing else;
-  - one section PR (`open` in `section_pr/open.rs`): the requests above plus the reads they're built from.
+  - one section PR (`open` in `section_pr/open.rs`): the requests above plus the reads they're
+    built from.
     Through a fork, your token only reads the fork (`GET /repos/{fork}`, `/user/installations`)
     and writes to it; the TWIR repo is read with the server token, or without one when
     `GITHUB_TOKEN` is unset (GitHub then allows 60 requests an hour);
@@ -97,10 +98,11 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
   that scan is skipped and logged). It only runs after an admin's first scan, so it never
   reads the whole history.
   Use a fine-grained token with "Public repositories (read-only)" and no permissions. If GitHub
-  rejects it (401, or a 403 that isn't a rate limit), twix stops sending it, reads
-  unauthenticated, and shows "GitHub token rejected" in the top bar; it re-checks every
-  10 minutes (`github::check_token`). The one exception is the CLI: `just scan-prs` sets it to your own `gh`
-  token and runs the PR scan with it.
+  rejects it (401, or a 403 that isn't a rate limit, on the token check; a 401 on the PR scan
+  also counts), twix stops sending it, reads unauthenticated, and shows "GitHub token
+  rejected" in the top bar; it re-checks every 10 minutes (`github::check_token`). The one
+  exception is the CLI: `just scan-prs` sets it to your own `gh` token and runs the PR scan
+  with it.
 - **GitHub App permissions**: Pull requests: read & write, to comment on, close and open PRs.
   Contents: read & write, to push the section PR's branch. Metadata read is implied. A user
   token can do whatever both the app's permissions and your own access allow, in repos where the

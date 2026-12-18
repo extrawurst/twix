@@ -478,11 +478,8 @@ async fn graphql_page(
     cursor: Option<&str>,
     first: u32,
 ) -> Result<Option<PrPage>> {
-    let res = match github::pr_history(&state.http, auth, cursor, first)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-    {
+    let (req, token_sent) = github::pr_history(&state.http, auth, cursor, first);
+    let res = match req.timeout(Duration::from_secs(30)).send().await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, first, "GraphQL request failed");
@@ -494,7 +491,14 @@ async fn graphql_page(
         return Ok(None);
     }
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        bail!("GitHub rejected the token; start the scan again");
+        let why = github::unauthorized(auth, token_sent, res).await;
+        match (auth, token_sent) {
+            (Auth::User(_), _) => bail!("GitHub rejected your token ({why}); sign in again"),
+            (Auth::Public, true) => bail!("GitHub rejected the server GITHUB_TOKEN ({why})"),
+            (Auth::Public, false) => {
+                bail!("no usable server GITHUB_TOKEN; an admin has to scan from the Admin page")
+            }
+        }
     }
     let gql: Gql = res.error_for_status()?.json().await?;
     if let Some(errors) = gql.errors {
