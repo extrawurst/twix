@@ -195,6 +195,7 @@ fn app(state: AppState) -> Router {
             "/community/pr-links/{id}/edit",
             get(items::pr_link_edit_form).post(items::pr_link_edit_save),
         )
+        .route("/community/prs/refresh", post(items::refresh_prs))
         .route(
             "/community/prs/{number}/close",
             get(close_pr::confirm).post(close_pr::start),
@@ -316,6 +317,7 @@ mod tests {
         ("POST", "/community/pr-links/1/edit"),
         ("GET", "/community/prs/1/close"),
         ("POST", "/community/prs/1/close"),
+        ("POST", "/community/prs/refresh"),
         ("GET", "/community/section-pr"),
         ("POST", "/community/section-pr"),
         ("GET", "/community/items/1/edit"),

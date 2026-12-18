@@ -341,8 +341,12 @@ details.fold:not([open]) > summary h2 { margin-bottom: 0; }
   .vote { width: 2.25rem; height: 2.25rem; }
 }
 
-.sync-note { margin-top: 1.25rem; font-size: .75rem; }
+.sync-note { margin-left: .75rem; font-size: .72rem; display: inline-flex; align-items: baseline; gap: .3rem; }
 .sync-note time { font-family: var(--mono); }
+.sync-note button { background: none; border: none; padding: 0 .2rem; font: inherit; font-size: .95rem; line-height: 1; color: inherit; cursor: pointer; }
+.sync-note button[aria-disabled="true"] { opacity: .4; cursor: not-allowed; }
+.sync-note button.spinning { opacity: 1; cursor: progress; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 
 /* ---------- archive ---------- */
 .issue-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: .4rem; }
@@ -574,4 +578,5 @@ button.link.danger { color: var(--no); }
   .loop li { animation: none; }
   .loop-track, .motion-only, .dg .dot, .dg .pulse { display: none; }
   .layer > summary::before { transition: none; }
+  .sync-note button.spinning { animation: none; }
 }

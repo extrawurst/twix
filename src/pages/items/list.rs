@@ -151,6 +151,9 @@ struct IndexPage {
     closed: Vec<store::PrClosure>,
     /// The app is installed on the repo with PR write access, so closing can work.
     can_close: bool,
+    /// The server token is usable: without it even unchanged answers count against the 60
+    /// requests/hour, so the refresh button is off.
+    can_refresh: bool,
     /// The draft's section PR and how long ago it was last updated.
     section_pr: Option<(store::SectionPr, String)>,
     section_state: Option<store::PrState>,
@@ -255,6 +258,7 @@ pub async fn index(
         synced,
         closed,
         can_close,
+        can_refresh: crate::github::token().is_some(),
         section_pr,
         section_state,
         editorial,
@@ -545,6 +549,23 @@ pub async fn collapse(
     let mut conn = state.pool.get().await?;
     store::set_item_collapsed(&mut conn, id, editor.id, form.collapse).await?;
     Ok(form.respond(&format!("item-{id}")))
+}
+
+#[derive(Deserialize)]
+pub struct RefreshForm {
+    back: Option<String>,
+}
+
+/// The refresh button: syncs the open PRs now, so ones just closed on GitHub drop off.
+pub async fn refresh_prs(
+    State(state): State<AppState>,
+    CanEdit(_): CanEdit,
+    Form(form): Form<RefreshForm>,
+) -> Response {
+    if crate::github::token().is_some() {
+        crate::prs::open_prs::sync_now(&state).await;
+    }
+    back_to(form.back.as_deref(), "prs-synced")
 }
 
 /// A whole PR card: all its open links.
