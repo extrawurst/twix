@@ -43,20 +43,31 @@ pub(super) fn voter_join(ratings: &'static str, col: &'static str, target: &'sta
     )
 }
 
+/// Editors, past ones included: whoever merged a PR, plus editors and admins here. A bulk commit
+/// alone doesn't make one: contributors send those too. Lowercase logins.
+macro_rules! editors {
+    () => {
+        "SELECT merged_by FROM pr_submissions WHERE merged_by IS NOT NULL
+        UNION SELECT lower(github_login) FROM users WHERE role IN ('editor', 'admin')"
+    };
+}
+
 /// Contributor proposals that count as suggestions: everyone who proposed a link, whatever
 /// happened to their PR. An editor's merged re-add after someone else's merged PR is fixing the
-/// draft, not a suggestion; editors are whoever merged PRs or compiled links in bulk. A macro
-/// so `concat!` can build on it.
+/// draft, not a suggestion. A macro so `concat!` can build on it.
 macro_rules! suggestions {
     () => {
-        "SELECT s.* FROM pr_submissions s
+        concat!(
+            "SELECT s.* FROM pr_submissions s
     WHERE NOT s.bulk AND NOT (s.pr_state = 'MERGED' AND EXISTS (
         SELECT 1 FROM pr_submissions e
         WHERE e.url_key = s.url_key AND NOT e.bulk AND e.pr_state = 'MERGED'
           AND e.github_login <> s.github_login
           AND (e.pr_created_at, e.pr_number) < (s.pr_created_at, s.pr_number))
-      AND s.github_login IN (SELECT merged_by FROM pr_submissions WHERE merged_by IS NOT NULL
-        UNION SELECT github_login FROM pr_submissions WHERE bulk))"
+      AND s.github_login IN (",
+            editors!(),
+            "))"
+        )
     };
 }
 const SUGGESTIONS: &str = suggestions!();
@@ -210,6 +221,13 @@ impl PrOrigin {
 /// Joins adding the origin of the link whose `url_key` is the SQL expression `key`: `os` (its
 /// submitters and first PR) and `om` (approver and merged PR), as in [`PrOrigin`].
 fn origin_laterals(key: &'static str) -> String {
+    // An editor's batch PR names its author; anyone else's PR, even one an editor pushed to, its
+    // merger.
+    let by_author = concat!(
+        "((s.bulk OR s.github_login <> s.pr_author) AND s.pr_author IN (",
+        editors!(),
+        "))"
+    );
     format!(
         "
     LEFT JOIN LATERAL (SELECT coalesce(array_agg(g.login ORDER BY g.at, g.pr), '{{}}') AS submitters,
@@ -219,18 +237,20 @@ fn origin_laterals(key: &'static str) -> String {
                                     min(pr_number) AS pr
                              FROM ({SUGGESTIONS}) sg WHERE sg.url_key = {key}
                              GROUP BY github_login) g) os ON true
-    LEFT JOIN LATERAL (SELECT CASE WHEN s.bulk OR s.github_login <> s.pr_author
-                                   THEN s.pr_author ELSE s.merged_by END AS approver,
-                              s.pr_number AS merged_pr
-                       FROM pr_submissions s
-                       WHERE s.url_key = {key} AND s.pr_state = 'MERGED'
-                         -- PRs whose commits landed via another PR count as merged, with no merger.
-                         AND (s.bulk OR s.github_login <> s.pr_author OR s.merged_by IS NOT NULL)
+    LEFT JOIN LATERAL (SELECT m.approver, m.merged_pr
+                       FROM (SELECT CASE WHEN {by_author} THEN s.pr_author ELSE s.merged_by END
+                                      AS approver,
+                                    s.pr_number AS merged_pr, s.merged_by,
+                                    coalesce(s.pr_merged_at, s.pr_created_at) AS at
+                             FROM pr_submissions s
+                             WHERE s.url_key = {key} AND s.pr_state = 'MERGED') m
+                       -- A PR whose commits landed via another PR counts as merged, with no
+                       -- merger: it names nobody unless an editor opened it.
+                       WHERE m.approver IS NOT NULL
                        -- The first merge names the approver; rows from before mergedAt was
                        -- stored fall back to when their PR was opened. A PR carried by another
                        -- one merges seconds after it, or in the same second.
-                       ORDER BY coalesce(s.pr_merged_at, s.pr_created_at), s.merged_by IS NULL,
-                                s.pr_number
+                       ORDER BY m.at, m.merged_by IS NULL, m.merged_pr
                        LIMIT 1) om ON true"
     )
 }
@@ -759,9 +779,7 @@ pub enum EditorSort {
     Merged,
 }
 
-/// Everyone the history counts as an editor (merged a community PR, made a batch commit or opened
-/// a section PR),
-/// with what they're credited for, to review that detection.
+/// Everyone counted as an editor ([`editors!`]), with what they're credited for.
 pub async fn editor_summaries(conn: &mut Conn, sort: EditorSort) -> Result<Vec<EditorSummary>> {
     let order = match sort {
         EditorSort::Approved => "approved DESC, batch_prs DESC, login",
@@ -769,11 +787,9 @@ pub async fn editor_summaries(conn: &mut Conn, sort: EditorSort) -> Result<Vec<E
         EditorSort::Merged => "merged DESC, approved DESC, login",
     };
     let cte = contributors_cte();
+    let editors = editors!();
     Ok(diesel::sql_query(format!(
-        "WITH {cte}, ed AS (
-            SELECT lower(merged_by) AS login FROM pr_submissions WHERE merged_by IS NOT NULL
-            UNION SELECT lower(github_login) FROM pr_submissions WHERE bulk
-         ), bp AS (
+        "WITH {cte}, ed(login) AS ({editors}), bp AS (
             SELECT lower(pr_author) AS login, count(DISTINCT pr_number) AS batch_prs
             FROM pr_submissions WHERE bulk AND pr_state = 'MERGED' GROUP BY 1
          ), mg AS (
