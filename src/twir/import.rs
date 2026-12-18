@@ -7,7 +7,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use diesel_async::AsyncConnection;
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
@@ -34,6 +34,10 @@ struct Entry {
 
 static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// After an import where a file didn't load: when to try again. Hourly, not every sync, so a
+/// file that keeps failing doesn't keep the database awake.
+static RETRY_AT: Mutex<Option<DateTime<Utc>>> = Mutex::new(None);
+
 /// ETag of the last draft/ listing seen. The folder changes when an issue is published, the next
 /// draft starts, or links land in the draft.
 static DRAFT_ETAG: Mutex<Option<String>> = Mutex::new(None);
@@ -41,10 +45,16 @@ static DRAFT_ETAG: Mutex<Option<String>> = Mutex::new(None);
 /// Imports when the repo's draft/ folder changed since the last check. An unchanged answer (304)
 /// costs no rate limit and doesn't touch the database. The first check after a start imports.
 pub async fn import_if_draft_changed(state: &AppState) -> Result<Option<String>> {
+    let retry_due = RETRY_AT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| Utc::now() >= at);
+    // A due retry asks without the ETag, so the unchanged folder still imports.
     let known = DRAFT_ETAG
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+        .clone()
+        .filter(|_| !retry_due);
     let url = format!("{}/contents/draft", github::repo_api());
     let Some((_, etag)) = github::get_if_changed(state, &url, known.as_deref())
         .await
@@ -55,10 +65,15 @@ pub async fn import_if_draft_changed(state: &AppState) -> Result<Option<String>>
     let Imported { summary, complete } = import(state, false)
         .await
         .inspect_err(|_| crate::metrics::draft_import(false))?;
-    // Only after a complete import, so a failed one or a file that didn't load is retried next time.
-    if complete {
-        *DRAFT_ETAG.lock().unwrap_or_else(PoisonError::into_inner) = etag;
-    }
+    // Saved either way: a failed import (Err above) is retried next sync, a file that didn't load
+    // at RETRY_AT.
+    *DRAFT_ETAG.lock().unwrap_or_else(PoisonError::into_inner) = etag;
+    *RETRY_AT.lock().unwrap_or_else(PoisonError::into_inner) = if complete {
+        None
+    } else {
+        tracing::warn!("a draft/ or content/ file didn't load; retrying the import in an hour");
+        Some(Utc::now() + chrono::Duration::hours(1))
+    };
     crate::metrics::draft_import(complete);
     Ok(Some(summary))
 }

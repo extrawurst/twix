@@ -15,7 +15,7 @@
   {% else %}
   <label>URL
     <input type="url" name="url" value="{{ form.url }}" required>
-    <span class="muted small">Changing it to a different link clears this link's votes, so it gets voted on again.</span>
+    <span class="muted small">Changing it to a different link clears this link's votes, so it gets voted on again. While voting is locked, a link with votes keeps its URL.</span>
   </label>
   {% endif %}
 

@@ -86,8 +86,8 @@ pub async fn edit_save(
             && let Some(pr) = super::list::voting_locked_by(&state, &mut conn).await?
         {
             let msg = format!(
-                "The URL can't change while community PR #{pr} is open or merged: that would \
-                 clear the link's votes. Title, category, tags and author can."
+                "This link has votes and PR #{pr} locks voting, so its URL can't change: that \
+                 would clear the votes. Title, category, tags and author can."
             );
             return Ok(invalid(form, &msg));
         }
