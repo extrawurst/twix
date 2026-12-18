@@ -20,8 +20,8 @@ A comment, then a close, on a pull request. Both writes are in one function, `cl
    the editor reviewed;
 4. if the editor's own GitHub account has triage, push, maintain or admin access to the repo.
 
-The comment goes first and the close only follows if it worked. A retry reuses a standard reply
-the editor already posted on that PR. The client follows no redirects (`github::write::client`). The texts are in
+The comment goes first and the close only follows if it worked. A retry reuses the same reply
+if the editor already posted it on that PR; the other standard reply doesn't count. The client follows no redirects (`github::write::client`). The texts are in
 `responses/`.
 
 ### The section PR

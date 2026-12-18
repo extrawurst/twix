@@ -296,6 +296,23 @@ pub async fn item_is_rateable(conn: &mut Conn, item_id: i32) -> Result<bool> {
         > 0)
 }
 
+/// Whether the item has votes that count, the ones a URL change would visibly delete.
+pub async fn item_has_votes(conn: &mut Conn, item_id: i32) -> Result<bool> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Bool)]
+        voted: bool,
+    }
+    let row: Row = diesel::sql_query(format!(
+        "SELECT EXISTS (SELECT 1 FROM ratings r JOIN users voter ON voter.id = r.editor_id
+                        WHERE r.item_id = $1 AND {VOTER_COUNTS}) AS voted"
+    ))
+    .bind::<Int4, _>(item_id)
+    .get_result(conn)
+    .await?;
+    Ok(row.voted)
+}
+
 /// What a vote is on.
 #[derive(Clone, Copy)]
 pub enum VoteOn {

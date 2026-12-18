@@ -283,6 +283,13 @@ async fn sync_locked(state: &AppState, cache: &mut Cache) -> Result<String> {
         .unwrap_or_else(PoisonError::into_inner) = editorial;
     let left = record_left(state, &mut conn, &open).await?;
     let (section_failed, section_merged) = sync_section_states(state, &mut conn, &open).await?;
+    // The import above ran before the merge was stored: if the issue is out already, it moved nothing.
+    if section_merged {
+        let carried = store::carry_late_links(&mut conn).await?;
+        if carried > 0 {
+            tracing::info!(carried, "late links moved to the next draft");
+        }
+    }
     // Not tied to one open PR: only a full sync retries them.
     let others_failed = left.failed + section_failed;
     drop(conn);

@@ -7,7 +7,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use diesel_async::AsyncConnection;
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
@@ -20,6 +20,12 @@ pub fn spawn(state: AppState) {
     job::spawn(&status, "Import", async move { run(&state, false).await });
 }
 
+/// What a run did, and whether every file could be fetched.
+struct Imported {
+    summary: String,
+    complete: bool,
+}
+
 #[derive(Deserialize)]
 struct Entry {
     name: String,
@@ -28,6 +34,10 @@ struct Entry {
 
 static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// After an import where a file didn't load: when to try again. Hourly, not every sync, so a
+/// file that keeps failing doesn't keep the database awake.
+static RETRY_AT: Mutex<Option<DateTime<Utc>>> = Mutex::new(None);
+
 /// ETag of the last draft/ listing seen. The folder changes when an issue is published, the next
 /// draft starts, or links land in the draft.
 static DRAFT_ETAG: Mutex<Option<String>> = Mutex::new(None);
@@ -35,10 +45,16 @@ static DRAFT_ETAG: Mutex<Option<String>> = Mutex::new(None);
 /// Imports when the repo's draft/ folder changed since the last check. An unchanged answer (304)
 /// costs no rate limit and doesn't touch the database. The first check after a start imports.
 pub async fn import_if_draft_changed(state: &AppState) -> Result<Option<String>> {
+    let retry_due = RETRY_AT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| Utc::now() >= at);
+    // A due retry asks without the ETag, so the unchanged folder still imports.
     let known = DRAFT_ETAG
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+        .clone()
+        .filter(|_| !retry_due);
     let url = format!("{}/contents/draft", github::repo_api());
     let Some((_, etag)) = github::get_if_changed(state, &url, known.as_deref())
         .await
@@ -46,12 +62,19 @@ pub async fn import_if_draft_changed(state: &AppState) -> Result<Option<String>>
     else {
         return Ok(None);
     };
-    let summary = run(state, false)
+    let Imported { summary, complete } = import(state, false)
         .await
         .inspect_err(|_| crate::metrics::draft_import(false))?;
-    // Only after a successful import, so a failed one is retried next time.
+    // Saved either way: a failed import (Err above) is retried next sync, a file that didn't load
+    // at RETRY_AT.
     *DRAFT_ETAG.lock().unwrap_or_else(PoisonError::into_inner) = etag;
-    crate::metrics::draft_import(true);
+    *RETRY_AT.lock().unwrap_or_else(PoisonError::into_inner) = if complete {
+        None
+    } else {
+        tracing::warn!("a draft/ or content/ file didn't load; retrying the import in an hour");
+        Some(Utc::now() + chrono::Duration::hours(1))
+    };
+    crate::metrics::draft_import(complete);
     Ok(Some(summary))
 }
 
@@ -72,6 +95,10 @@ async fn list(state: &AppState, dir: &str) -> Result<Vec<Entry>> {
 
 /// `full` re-fetches already imported published issues too (still additive).
 pub async fn run(state: &AppState, full: bool) -> Result<String> {
+    Ok(import(state, full).await?.summary)
+}
+
+async fn import(state: &AppState, full: bool) -> Result<Imported> {
     // Button, background sync and CLI may overlap; one run at a time keeps writes ordered.
     let _running = RUN_LOCK.lock().await;
     let content = list(state, "content").await?;
@@ -117,12 +144,15 @@ pub async fn run(state: &AppState, full: bool) -> Result<String> {
 
     let mut conn = state.pool.get().await?;
     let (mut issues, mut items, mut dropped, mut failed) = (0, 0, 0, Vec::new());
+    // A file without a date fails every time: only fetches are worth a retry.
+    let mut complete = true;
     for (name, is_published, text) in fetched {
         let text = match text {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(file = %name, error = %e, "fetch failed");
                 failed.push(name);
+                complete = false;
                 continue;
             }
         };
@@ -185,7 +215,7 @@ pub async fn run(state: &AppState, full: bool) -> Result<String> {
     if !failed.is_empty() {
         summary.push_str(&format!(" Failed: {}.", failed.join(", ")));
     }
-    Ok(summary)
+    Ok(Imported { summary, complete })
 }
 
 fn date_from_name(name: &str) -> Option<NaiveDate> {
