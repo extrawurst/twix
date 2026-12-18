@@ -342,6 +342,10 @@ mod tests {
     ];
 
     async fn serve() -> String {
+        serve_with(db::unconnected_pool()).await
+    }
+
+    async fn serve_with(pool: DbPool) -> String {
         let config = Config {
             github_client_id: "id".into(),
             github_client_secret: "secret".into(),
@@ -360,7 +364,7 @@ mod tests {
             pr_scan: Default::default(),
             open_prs: Default::default(),
             config: Arc::new(config),
-            pool: db::unconnected_pool(),
+            pool,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -407,6 +411,81 @@ mod tests {
         for path in ["/", "/login", "/healthz", "/static/app.css"] {
             let res = http.get(format!("{base}{path}")).send().await.unwrap();
             assert_eq!(res.status(), 200, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_visits_leave_the_database_alone() {
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let base = serve_with(db::unconnected_pool_counting(tries.clone())).await;
+        let http = client();
+        for path in ["/", "/login", "/healthz", "/community"] {
+            http.get(format!("{base}{path}")).send().await.unwrap();
+        }
+        assert_eq!(tries.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// Against the test database (`just test-db`): rows here are committed, so it cleans up.
+    mod db_tests {
+        use super::*;
+        use axum_extra::extract::cookie::{Cookie, PrivateCookieJar};
+        use diesel::prelude::*;
+        use diesel_async::RunQueryDsl;
+
+        #[tokio::test]
+        async fn a_cookie_of_an_ended_session_is_dropped() {
+            use crate::schema::users::dsl as u;
+            let Some(url) = db::test_database_url().await else {
+                return;
+            };
+            let pool = db::pool(&url).await.unwrap();
+            let mut conn = pool.get().await.unwrap();
+            let login = "zz-ended-session";
+            diesel::delete(u::users.filter(u::github_login.eq(login)))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            // A reader: a leftover row after a failed run grants nothing.
+            let id: i32 = diesel::insert_into(u::users)
+                .values((u::github_login.eq(login), u::role.eq(db::Role::Reader)))
+                .returning(u::id)
+                .get_result(&mut conn)
+                .await
+                .unwrap();
+            // Signed in a minute ago, then signed out on another device.
+            let issued = chrono::Utc::now().timestamp() - 60;
+            let set = PrivateCookieJar::new(Key::from(&[7; 64]))
+                .add(Cookie::new("twix_session", format!("{id}.{issued}")))
+                .into_response();
+            let cookie = set.headers()[axum::http::header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
+            db::sign_out(&mut conn, id).await.unwrap();
+
+            let base = serve_with(pool.clone()).await;
+            for path in ["/", "/community"] {
+                let res = client()
+                    .get(format!("{base}{path}"))
+                    .header(axum::http::header::COOKIE, &cookie)
+                    .send()
+                    .await
+                    .unwrap();
+                let dropped = res
+                    .headers()
+                    .get_all(axum::http::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|v| v.starts_with("twix_session=") && v.contains("Max-Age=0"));
+                assert!(dropped, "{path}: {:?}", res.headers());
+            }
+            diesel::delete(u::users.find(id))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
     }
 

@@ -80,6 +80,17 @@ struct Cache {
     etag: Option<String>,
     /// (number, head commit, title) of every open PR at the last database sync.
     seen: Option<Vec<(i32, String, String)>>,
+    /// When to ask the DB again whether a PR scan is owed: `None` at start and after the open
+    /// PRs changed (a section PR merging leaves the list). An idle server lets Neon sleep.
+    scan_check: Option<ScanCheck>,
+}
+
+#[derive(Clone, Copy)]
+enum ScanCheck {
+    /// Nothing owed.
+    Settled,
+    /// A failed scan waits for its retry.
+    At(DateTime<Utc>),
 }
 
 /// A section PR branch in the repo itself, e.g. one whose recording here failed. Only people
@@ -137,8 +148,9 @@ pub async fn sync(state: &AppState) -> Result<String> {
     let Ok(mut cache) = state.open_prs.cache.try_lock() else {
         return Ok("A sync is already running.".into());
     };
-    // Before the early returns below: a due scan mustn't wait for the open PRs to change.
-    if let Err(e) = scan_if_due(state).await {
+    // Before the early returns below: a scan owed since the start, or retried after a failure,
+    // mustn't wait for the open PRs to change.
+    if let Err(e) = scan_if_due(state, &mut cache).await {
         tracing::warn!(error = ?e, "due PR scan check failed");
     }
     // A published issue or a new draft switches the draft page; failures mustn't block the PRs.
@@ -184,6 +196,7 @@ pub async fn sync(state: &AppState) -> Result<String> {
         cache.etag = etag;
         return Ok("Open PRs unchanged.".into());
     }
+    cache.scan_check = None;
 
     // Kept between runs, so later fetches only transfer what changed.
     let dir = std::env::temp_dir().join("twix-open-prs");
@@ -234,7 +247,7 @@ pub async fn sync(state: &AppState) -> Result<String> {
         if github::token().is_none() {
             tracing::warn!("section PR merged but no usable GITHUB_TOKEN: run the PR scan");
         }
-        if let Err(e) = scan_if_due(state).await {
+        if let Err(e) = scan_if_due(state, &mut cache).await {
             tracing::warn!(error = ?e, "due PR scan check failed");
         }
     }
@@ -247,10 +260,8 @@ pub async fn sync(state: &AppState) -> Result<String> {
     let carried = store::carry_pr_votes(&mut conn).await?;
     // Only now: a failed sync is retried next time instead of looking unchanged.
     if failed == 0 {
-        *cache = Cache {
-            etag,
-            seen: Some(seen),
-        };
+        cache.etag = etag;
+        cache.seen = Some(seen);
     }
 
     let mut summary = format!(
@@ -262,6 +273,11 @@ pub async fn sync(state: &AppState) -> Result<String> {
     );
     if failed > 0 {
         summary.push_str(&format!(" {failed} PRs failed; see logs."));
+        // Nothing is cached then, so every tick redoes the whole sync and Neon never sleeps.
+        tracing::warn!(
+            failed,
+            "open PR sync incomplete: retried in full next time, keeping the DB awake"
+        );
     }
     Ok(summary)
 }
@@ -379,14 +395,27 @@ async fn sync_section_states(
 
 /// The PR history credits a merged section PR's links to its author: scans with the server token
 /// until one that started after the merge succeeds.
-async fn scan_if_due(state: &AppState) -> Result<()> {
-    let mut conn = state.pool.get().await?;
-    if github::token().is_some()
-        && history::scan_due(&mut conn).await?
-        && history::spawn(state.clone(), None, "open PR sync")
-    {
-        history::mark_tried(&mut conn).await?;
+async fn scan_if_due(state: &AppState, cache: &mut Cache) -> Result<()> {
+    let waiting = match cache.scan_check {
+        Some(ScanCheck::Settled) => true,
+        Some(ScanCheck::At(at)) => Utc::now() < at,
+        None => false,
+    };
+    if github::token().is_none() || waiting {
+        return Ok(());
     }
+    let mut conn = state.pool.get().await?;
+    cache.scan_check = match history::scan_due(&mut conn).await? {
+        history::Due::No => Some(ScanCheck::Settled),
+        history::Due::Later(at) => Some(ScanCheck::At(at)),
+        // A scan that fails is retried in an hour; one already running is asked about next time.
+        history::Due::Now => {
+            if history::spawn(state.clone(), None, "open PR sync") {
+                history::mark_tried(&mut conn).await?;
+            }
+            None
+        }
+    };
     Ok(())
 }
 

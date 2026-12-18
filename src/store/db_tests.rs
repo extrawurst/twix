@@ -11,14 +11,7 @@ use crate::schema::{pr_link_ratings, pr_links, ratings, users};
 
 /// A connection inside a test transaction; None when no test database is configured.
 async fn test_conn() -> Option<AsyncPgConnection> {
-    static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-    let url = std::env::var("TWIX_TEST_DATABASE_URL").ok()?;
-    // Tests run in parallel; migrating twice at once would race.
-    MIGRATED
-        .get_or_init(|| async {
-            crate::db::init(&url).await.expect("migrations");
-        })
-        .await;
+    let url = crate::db::test_database_url().await?;
     let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
     conn.begin_test_transaction().await.unwrap();
     Some(conn)

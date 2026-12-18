@@ -661,7 +661,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
     <ul>
       <li><b>Deploys</b> happen on every push to <code>master</code>. CI runs fmt, clippy and the tests (the database ones against a throwaway Postgres), builds a Docker image, pushes it to ghcr.io and restarts twix on our small k3s cluster.</li>
       <li><b>Secrets</b> live in the cluster, never in the repo.</li>
-      <li>The <b>database</b> is Neon's serverless Postgres, which sleeps when nobody uses it. We try not to wake it up, so the landing page never touches it and the GitHub checks skip it when nothing changed.</li>
+      <li>The <b>database</b> is Neon's serverless Postgres, which sleeps when nobody uses it. We try not to wake it up, so the landing page only touches it for signed-in visitors and the GitHub checks skip it when nothing changed.</li>
       <li><b>Sign-in</b> goes through GitHub. Removing someone from twix takes effect right away. Signing out signs you out on every device.</li>
       <li><b>Closing PRs</b> needs our GitHub App to have the <b>Pull requests: read &amp; write</b> permission and to be installed on <code>rust-lang/this-week-in-rust</code>.
       The sign-in acts as the editor, so they also need triage or write access to that repo.</li>
