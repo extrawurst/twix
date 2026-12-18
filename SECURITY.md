@@ -116,7 +116,8 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
 - Roles (`db::Role`), checked per handler by extractors in `src/auth.rs`:
   - `SignedIn`, any role. Readers can browse.
   - `CanEdit`, editors and admins: vote, collapse (only for themselves), submit
-    and edit draft links, close PRs, open the section PR, run the GitHub App check.
+    and edit draft links, close PRs, open the section PR, run the GitHub App check, sync the
+    open PRs now (only with the server token).
   - `IsAdmin`, admins only: manage users, run the import, start the PR scan.
 - Deactivating a user (`db::deactivate`, admins only, not yourself) takes effect on their next
   request. They can't sign in anymore and their votes stop counting. Their history stays.

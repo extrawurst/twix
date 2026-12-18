@@ -41,7 +41,7 @@ pub struct OpenPrs {
     cache: tokio::sync::Mutex<Cache>,
     /// Last time GitHub was asked, changed or not.
     checked: Mutex<Option<DateTime<Utc>>>,
-    /// Open editorial PRs from the last full sync.
+    /// Open editorial PRs, as of the last time each was read.
     editorial: Mutex<Vec<EditorialPr>>,
 }
 
@@ -79,8 +79,12 @@ const EDITORIAL_MIN_LINKS: usize = 2;
 #[derive(Default)]
 struct Cache {
     etag: Option<String>,
-    /// (number, head commit, title) of every open PR at the last database sync.
+    /// (number, head commit, title) of the open PRs at the last database sync. A failure leaves
+    /// an entry no list matches, so the next sync retries it, also once that PR has left.
     seen: Option<Vec<(i32, String, String)>>,
+    /// The editors and community headings those PRs were read with: when either changes, every
+    /// PR is read again.
+    read_with: Option<(Vec<String>, Vec<String>)>,
     /// When to ask the DB again whether a PR scan is owed: `None` at start and after the open
     /// PRs changed (a section PR merging leaves the list). An idle server lets Neon sleep.
     scan_check: Option<ScanCheck>,
@@ -135,7 +139,28 @@ pub fn refresh_if_stale(state: &AppState) {
 }
 
 async fn sync_logged(state: &AppState, trigger: &str) {
-    match sync(state).await {
+    log_sync(state, trigger, sync(state).await).await;
+}
+
+/// For the refresh button: waits for a sync that's already running, then syncs, so the page
+/// shows what GitHub has now.
+pub async fn sync_now(state: &AppState) {
+    let state = state.clone();
+    // Its own task, so a request that's dropped can't stop the sync halfway.
+    let task = tokio::spawn(async move {
+        let result = {
+            let mut cache = state.open_prs.cache.lock().await;
+            sync_locked(&state, &mut cache).await
+        };
+        log_sync(&state, "refresh", result).await;
+    });
+    if let Err(e) = task.await {
+        tracing::error!(error = %e, "open PR sync crashed");
+    }
+}
+
+async fn log_sync(state: &AppState, trigger: &str, result: Result<String>) {
+    match result {
         Ok(summary) => tracing::info!(%summary, trigger, "open PR sync"),
         Err(e) => {
             metrics::sync("failed");
@@ -150,9 +175,13 @@ pub async fn sync(state: &AppState) -> Result<String> {
     let Ok(mut cache) = state.open_prs.cache.try_lock() else {
         return Ok("A sync is already running.".into());
     };
+    sync_locked(state, &mut cache).await
+}
+
+async fn sync_locked(state: &AppState, cache: &mut Cache) -> Result<String> {
     // Before the early returns below: a scan owed since the start, or retried after a failure,
     // mustn't wait for the open PRs to change.
-    if let Err(e) = scan_if_due(state, &mut cache).await {
+    if let Err(e) = scan_if_due(state, cache).await {
         tracing::warn!(error = ?e, "due PR scan check failed");
     }
     // A published issue or a new draft switches the draft page; failures mustn't block the PRs.
@@ -201,14 +230,7 @@ pub async fn sync(state: &AppState) -> Result<String> {
         return Ok("Open PRs unchanged.".into());
     }
     cache.scan_check = None;
-
-    // Kept between runs, so later fetches only transfer what changed.
-    let dir = std::env::temp_dir().join("twix-open-prs");
-    if let Err(e) = fetch(&dir, &prs).await {
-        // A killed fetch can leave lock files behind; start fresh next time.
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        return Err(e);
-    }
+    let open: HashSet<i32> = prs.iter().map(|p| p.number).collect();
     let sections = history::community_sections(state).await?;
 
     let mut conn = state.pool.get().await?;
@@ -216,21 +238,39 @@ pub async fn sync(state: &AppState) -> Result<String> {
     let adopted = adopt_fork_section_prs(&mut conn, &prs, &section).await?;
     section.extend(adopted);
     let editors = store::editor_logins(&mut conn).await?;
-    let (mut proposed, mut failed) = (0, 0);
-    let mut editorial = Vec::new();
-    // One bad PR mustn't block the others; any failure leaves the cache cold, so it's retried.
+    let read_with = (sorted(&editors), sorted(&sections));
+    // Only new or changed PRs get their links re-read; a cold cache reads them all.
+    let seen_before = cache
+        .seen
+        .as_deref()
+        .filter(|_| cache.read_with.as_ref() == Some(&read_with));
+    let changed = changed_prs(&prs, seen_before);
+
+    // Kept between runs, so later fetches only transfer what changed.
+    let dir = std::env::temp_dir().join("twix-open-prs");
+    if !changed.is_empty()
+        && let Err(e) = fetch(&dir, &changed).await
+    {
+        // A killed fetch can leave lock files behind; start fresh next time.
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return Err(e);
+    }
+    let (mut read, mut proposed, mut failed) = (0, 0, HashSet::new());
+    let mut editorial = keep_editorial(&state.open_prs, &open, &changed);
+    // One bad PR mustn't block the others; a failed one stays out of the cache, so it's retried.
     // Section PRs aren't contributors' PRs: the draft page shows them on their own.
-    for pr in prs.iter().filter(|p| {
+    for pr in changed.iter().filter(|p| {
         !section.contains(&p.number)
             && !is_section_branch(&p.head)
             && !is_editors_fork_section(p, &editors)
     }) {
+        read += 1;
         match sync_pr(&mut conn, &dir, &sections, &editors, pr).await {
             Ok(Synced::Links(n)) => proposed += n,
             Ok(Synced::Editorial(e)) => editorial.push(e),
             Err(e) => {
                 tracing::warn!(error = ?e, pr = pr.number, "open PR sync failed for one PR");
-                failed += 1;
+                failed.insert(pr.number);
             }
         }
     }
@@ -241,17 +281,16 @@ pub async fn sync(state: &AppState) -> Result<String> {
         .editorial
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = editorial;
-    let open: HashSet<i32> = prs.iter().map(|p| p.number).collect();
     let left = record_left(state, &mut conn, &open).await?;
-    failed += left.failed;
     let (section_failed, section_merged) = sync_section_states(state, &mut conn, &open).await?;
-    failed += section_failed;
+    // Not tied to one open PR: only a full sync retries them.
+    let others_failed = left.failed + section_failed;
     drop(conn);
     if section_merged {
         if github::token().is_none() {
             tracing::warn!("section PR merged but no usable GITHUB_TOKEN: run the PR scan");
         }
-        if let Err(e) = scan_if_due(state, &mut cache).await {
+        if let Err(e) = scan_if_due(state, cache).await {
             tracing::warn!(error = ?e, "due PR scan check failed");
         }
     }
@@ -263,27 +302,44 @@ pub async fn sync(state: &AppState) -> Result<String> {
     let mut conn = state.pool.get().await?;
     let carried = store::carry_pr_votes(&mut conn).await?;
     // Only now: a failed sync is retried next time instead of looking unchanged.
-    if failed == 0 {
+    let failed_count = failed.len() + others_failed;
+    if failed_count == 0 {
         cache.etag = etag;
-        cache.seen = Some(seen);
     }
+    let mut next: Vec<_> = seen
+        .into_iter()
+        .map(|e| {
+            if failed.contains(&e.0) {
+                unmatchable(e.0)
+            } else {
+                e
+            }
+        })
+        .collect();
+    if others_failed > 0 {
+        // No PR 0: the next sync goes on, but re-reads nothing that's unchanged.
+        next.push(unmatchable(0));
+    }
+    cache.seen = Some(next);
+    cache.read_with = Some(read_with);
 
     let mut summary = format!(
-        "{} open PRs with {proposed} community links, {editorial_count} editorial; {} merged, \
-         {} closed since the last sync; {carried} votes carried over.",
+        "{read} of {} open PRs read, with {proposed} community links; {editorial_count} editorial; \
+         {} merged, {} closed since the last sync; {carried} votes carried over.",
         prs.len(),
         left.merged,
         left.closed
     );
+    let failed = failed_count;
     if failed == 0 {
         metrics::sync("synced");
     } else {
         metrics::sync("incomplete");
         summary.push_str(&format!(" {failed} PRs failed; see logs."));
-        // Nothing is cached then, so every tick redoes the whole sync and Neon never sleeps.
+        // Failed PRs aren't cached, so every tick reads them again and Neon never sleeps.
         tracing::warn!(
             failed,
-            "open PR sync incomplete: retried in full next time, keeping the DB awake"
+            "open PR sync incomplete: retried next time, keeping the DB awake"
         );
     }
     Ok(summary)
@@ -565,7 +621,49 @@ async fn sync_pr(
     Ok(Synced::Links(rows.len()))
 }
 
-async fn fetch(dir: &Path, prs: &[github::Pr]) -> Result<()> {
+fn unmatchable(number: i32) -> (i32, String, String) {
+    (number, String::new(), String::new())
+}
+
+fn sorted(set: &HashSet<String>) -> Vec<String> {
+    let mut v: Vec<String> = set.iter().cloned().collect();
+    v.sort();
+    v
+}
+
+/// Open PRs whose (number, head, title) isn't in `seen`: all of them when nothing is cached.
+fn changed_prs<'a>(
+    prs: &'a [github::Pr],
+    seen: Option<&[(i32, String, String)]>,
+) -> Vec<&'a github::Pr> {
+    prs.iter()
+        .filter(|p| {
+            seen.is_none_or(|seen| {
+                !seen.iter().any(|(n, sha, title)| {
+                    *n == p.number && *sha == p.head.sha && *title == p.title
+                })
+            })
+        })
+        .collect()
+}
+
+/// Editorial PRs from the last sync that are still open and weren't re-read.
+fn keep_editorial(
+    open_prs: &OpenPrs,
+    open: &HashSet<i32>,
+    changed: &[&github::Pr],
+) -> Vec<EditorialPr> {
+    open_prs
+        .editorial
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|e| open.contains(&e.number) && !changed.iter().any(|p| p.number == e.number))
+        .cloned()
+        .collect()
+}
+
+async fn fetch(dir: &Path, prs: &[&github::Pr]) -> Result<()> {
     if !dir.join("HEAD").exists() {
         git::init_bare(dir).await?;
     }
@@ -588,6 +686,49 @@ async fn fetch(dir: &Path, prs: &[github::Pr]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_or_changed_prs_are_read_again() {
+        let pr = |n, title: &str| {
+            let mut v = github::mock::pr(n);
+            v["title"] = title.into();
+            serde_json::from_value::<github::Pr>(v).unwrap()
+        };
+        let prs = [pr(1, "Add a"), pr(2, "Add b"), pr(3, "Add c")];
+        let numbers = |c: Vec<&github::Pr>| c.iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(numbers(changed_prs(&prs, None)), [1, 2, 3]);
+
+        let sha = prs[0].head.sha.clone();
+        let seen = [
+            (1, sha.clone(), "Add a".to_string()),
+            (2, sha.clone(), "Old title".to_string()),
+            (3, "older".to_string(), "Add c".to_string()),
+            (4, sha, "Gone".to_string()),
+        ];
+        assert_eq!(numbers(changed_prs(&prs, Some(&seen))), [2, 3]);
+        // A failed read is retried even though nothing changed on GitHub.
+        let failed = [
+            (1, prs[0].head.sha.clone(), "Add a".to_string()),
+            unmatchable(2),
+        ];
+        assert_eq!(numbers(changed_prs(&prs[..2], Some(&failed))), [2]);
+
+        let state = OpenPrs::default();
+        *state.editorial.lock().unwrap() = [1, 2, 4]
+            .map(|number| EditorialPr {
+                number,
+                author: "ed".into(),
+                url: String::new(),
+                files: Vec::new(),
+            })
+            .to_vec();
+        let open = HashSet::from([1, 2, 3]);
+        let kept: Vec<_> = keep_editorial(&state, &open, &changed_prs(&prs, Some(&seen)))
+            .iter()
+            .map(|e| e.number)
+            .collect();
+        assert_eq!(kept, [1]);
+    }
 
     fn from_fork(author: &str, fork: &str, branch: &str) -> github::Pr {
         let mut pr = github::mock::pr(7);

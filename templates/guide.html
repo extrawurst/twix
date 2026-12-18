@@ -454,8 +454,8 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
         <section class="card">
           <h3><span class="num">3</span> Open PR sync</h3>
           <ul>
-            <li>Runs every 10 minutes, and when someone opens the Draft page: at most once a minute with the server's read-only GitHub token, else every 10 minutes. If GitHub rejects the token, twix reads without it and the top bar says so.</li>
-            <li>Fetches the open PRs' branches with git and reads the links they add under the community headings.</li>
+            <li>Runs every 10 minutes, and when someone opens the Draft page: at most once a minute with the server's read-only GitHub token, else every 10 minutes. With the token, editors can also sync right away with ↻ next to “last synced” by the Pull requests heading; the page reloads once it's done. If GitHub rejects the token, twix reads without it and the top bar says so.</li>
+            <li>Fetches the branches of new or changed open PRs (head commit or title) with git and reads the links they add under the community headings. Unchanged PRs aren't read again; after the editors or community headings changed, all are, once the open PR list changes again.</li>
             <li>Links are stored in <code>pr_links</code>, with the commit that added them, and votes in <code>pr_link_ratings</code>. Section PRs are skipped, but their state (open, merged, closed) is kept in <code>section_prs</code>.</li>
             <li>Editorial PRs (see <i>Editors on GitHub</i> under <i>Who can do what</i>) are skipped too. The Draft page shows them on their own line.</li>
             <li>When a PR is merged, or closed here as accepted, the votes of current editors and admins are copied onto the link in the draft, once. A link that's already in another issue, also under an edited link, isn't added to the draft again, and its PR votes keep counting there.</li>

@@ -106,6 +106,19 @@ document.querySelectorAll("form.collapse").forEach((form) => {
   });
 });
 
+// Refresh waits for the server's PR sync, spinning, then reloads.
+document.querySelectorAll("form.refresh").forEach((form) => {
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const button = e.submitter;
+    if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") return;
+    button.setAttribute("aria-disabled", "true"); // not `disabled`: see the template
+    button.classList.add("spinning");
+    const body = new URLSearchParams(new FormData(form));
+    fetch(form.action, { method: "POST", body, redirect: "manual" }).finally(() => location.reload());
+  });
+});
+
 // Votes post in the background and reload, which keeps the scroll position.
 document.querySelectorAll("form.rate").forEach((form) => {
   form.addEventListener("submit", (e) => {

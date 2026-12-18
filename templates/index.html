@@ -29,9 +29,25 @@
 <section class="card"><p class="muted">{{ empty_text }}</p></section>
 {% endif %}
 
-{% if !open_prs.is_empty() %}
+{# Always shown, so the sync time and ↻ are there with no open PRs too. #}
 <details class="group cards open-prs" id="open-prs" open>
-  <summary><h2 title="Open on GitHub, not in the draft until merged. Votes move onto the link once it is.">Pull requests <span class="count">{{ open_prs.len() }}</span></h2></summary>
+  <summary><h2 title="Open on GitHub, not in the draft until merged. Votes move onto the link once it is.">Pull requests <span class="count">{{ open_prs.len() }}</span></h2>
+    <span class="sync-note muted" id="prs-synced">{% if let Some((ago, at)) = synced %}last synced <time title="{{ at }}">{{ ago }}</time>{% else %}not synced yet{% endif %}
+    {%- if me.can_edit() %}
+    {# A form isn't allowed in a summary: the button belongs to the one below. #}
+    {% if can_refresh %}
+    <button type="submit" form="refresh-prs" title="Sync PRs from GitHub now" aria-label="Sync PRs from GitHub now">↻</button>
+    {% else %}
+    {# Not `disabled`: a click on a disabled button can reach the summary and fold the group. #}
+    <button type="submit" form="refresh-prs" aria-disabled="true" title="Needs the server's GitHub token" aria-label="Sync PRs from GitHub now (needs the server's GitHub token)">↻</button>
+    {% endif %}
+    {% endif %}</span>
+  </summary>
+  {% if me.can_edit() %}
+  <form method="post" action="/community/prs/refresh" class="refresh" id="refresh-prs">
+    <input type="hidden" name="back" value="{{ back }}">
+  </form>
+  {% endif %}
   {% for pr in open_prs %}
   {# Readers have no Expand button, so rows left from an earlier editor role must not apply. #}
   {% let pr_collapsed = me.can_edit() && pr.collapsed() %}
@@ -73,7 +89,6 @@
   </div>
   {% endfor %}
 </details>
-{% endif %}
 
 {% if !items.is_empty() %}
 <details class="group cards" id="editorial" open>
@@ -119,6 +134,5 @@
   {% for c in closed %}{% if !loop.first %} · {% endif %}<a href="{{ c.comment_url }}" target="_blank" rel="noopener noreferrer">#{{ c.pr_number }}</a> closed by @{{ c.closed_by }} ({{ c.response.label() }}){% endfor %}</p>
 {% endif %}
 
-<p class="sync-note muted">{% if let Some((ago, at)) = synced %}PRs last synced <time title="{{ at }}">{{ ago }}</time>{% else %}PRs not synced yet{% endif %}</p>
 
 {% endblock %}
