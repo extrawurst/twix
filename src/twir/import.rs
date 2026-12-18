@@ -20,6 +20,12 @@ pub fn spawn(state: AppState) {
     job::spawn(&status, "Import", async move { run(&state, false).await });
 }
 
+/// What a run did, and whether every file could be fetched.
+struct Imported {
+    summary: String,
+    complete: bool,
+}
+
 #[derive(Deserialize)]
 struct Entry {
     name: String,
@@ -46,12 +52,14 @@ pub async fn import_if_draft_changed(state: &AppState) -> Result<Option<String>>
     else {
         return Ok(None);
     };
-    let summary = run(state, false)
+    let Imported { summary, complete } = import(state, false)
         .await
         .inspect_err(|_| crate::metrics::draft_import(false))?;
-    // Only after a successful import, so a failed one is retried next time.
-    *DRAFT_ETAG.lock().unwrap_or_else(PoisonError::into_inner) = etag;
-    crate::metrics::draft_import(true);
+    // Only after a complete import, so a failed one or a file that didn't load is retried next time.
+    if complete {
+        *DRAFT_ETAG.lock().unwrap_or_else(PoisonError::into_inner) = etag;
+    }
+    crate::metrics::draft_import(complete);
     Ok(Some(summary))
 }
 
@@ -72,6 +80,10 @@ async fn list(state: &AppState, dir: &str) -> Result<Vec<Entry>> {
 
 /// `full` re-fetches already imported published issues too (still additive).
 pub async fn run(state: &AppState, full: bool) -> Result<String> {
+    Ok(import(state, full).await?.summary)
+}
+
+async fn import(state: &AppState, full: bool) -> Result<Imported> {
     // Button, background sync and CLI may overlap; one run at a time keeps writes ordered.
     let _running = RUN_LOCK.lock().await;
     let content = list(state, "content").await?;
@@ -117,12 +129,15 @@ pub async fn run(state: &AppState, full: bool) -> Result<String> {
 
     let mut conn = state.pool.get().await?;
     let (mut issues, mut items, mut dropped, mut failed) = (0, 0, 0, Vec::new());
+    // A file without a date fails every time: only fetches are worth a retry.
+    let mut complete = true;
     for (name, is_published, text) in fetched {
         let text = match text {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(file = %name, error = %e, "fetch failed");
                 failed.push(name);
+                complete = false;
                 continue;
             }
         };
@@ -185,7 +200,7 @@ pub async fn run(state: &AppState, full: bool) -> Result<String> {
     if !failed.is_empty() {
         summary.push_str(&format!(" Failed: {}.", failed.join(", ")));
     }
-    Ok(summary)
+    Ok(Imported { summary, complete })
 }
 
 fn date_from_name(name: &str) -> Option<NaiveDate> {

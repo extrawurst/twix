@@ -485,7 +485,10 @@ pub(super) fn back_to(back: Option<&str>, anchor: &str) -> Response {
 }
 
 /// The PR locking the draft's voting right now: our section PR, or an editor's own one.
-async fn voting_locked_by(state: &AppState, conn: &mut store::Conn) -> anyhow::Result<Option<i32>> {
+pub(super) async fn voting_locked_by(
+    state: &AppState,
+    conn: &mut store::Conn,
+) -> anyhow::Result<Option<i32>> {
     let Some(draft) = store::current_draft(conn).await? else {
         return Ok(None);
     };

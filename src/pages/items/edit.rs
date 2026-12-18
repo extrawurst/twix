@@ -81,6 +81,14 @@ pub async fn edit_save(
         Err(msg) => return Ok(invalid(form, msg)),
     };
     if link.key != item.url_key {
+        // A different link drops its votes, which the lock is there to keep.
+        if let Some(pr) = super::list::voting_locked_by(&state, &mut conn).await? {
+            let msg = format!(
+                "The URL can't change while community PR #{pr} is open or merged: that would \
+                 clear the link's votes. Title, category, tags and author can."
+            );
+            return Ok(invalid(form, &msg));
+        }
         let seen = store::find_by_keys(&mut conn, std::slice::from_ref(&link.key)).await?;
         if seen.iter().any(|s| s.issue_id == item.issue_id) {
             return Ok(invalid(

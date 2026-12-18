@@ -131,14 +131,15 @@ pub enum Refused {
     },
 }
 
-/// The URL of a standard reply `login` already posted on the PR, e.g. before a failed close.
+/// The URL of this reply if `login` already posted it on the PR, e.g. before a failed close.
+/// The other standard reply doesn't count: closing as accepted must not point at a rejection.
 async fn earlier_reply(
     http: &reqwest::Client,
     api: &str,
     token: &str,
     number: i32,
     login: &str,
-    author: &str,
+    reply: &str,
 ) -> Result<Option<String>, String> {
     #[derive(Deserialize)]
     struct Comment {
@@ -151,22 +152,19 @@ async fn earlier_reply(
         github::repo()
     );
     let comments: Vec<Comment> = github::get_json(http, &url, Auth::User(token)).await?;
-    let replies: Vec<String> = Kind::ALL.iter().map(|k| k.render(author)).collect();
     Ok(comments
         .into_iter()
         .find(|c| {
             c.user
                 .as_ref()
                 .is_some_and(|u| u.login.eq_ignore_ascii_case(login))
-                && c.body
-                    .as_deref()
-                    .is_some_and(|b| replies.iter().any(|r| r.trim() == b.trim()))
+                && c.body.as_deref().is_some_and(|b| b.trim() == reply.trim())
         })
         .map(|c| c.html_url))
 }
 
-/// Re-checks the PR, comments, and only closes it if the comment worked. Reuses a reply the
-/// editor already posted, so a retry after a failed close doesn't comment twice.
+/// Re-checks the PR, comments, and only closes it if the comment worked. Reuses the same reply
+/// if the editor already posted it, so a retry after a failed close doesn't comment twice.
 pub async fn close(
     http: &reqwest::Client,
     api: &str,
@@ -202,18 +200,17 @@ pub async fn close(
         repo: github::repo(),
         token,
     };
-    let earlier = earlier_reply(http, api, token, number, login, pr.author())
+    let text = kind.render(pr.author());
+    let earlier = earlier_reply(http, api, token, number, login, &text)
         .await
         .map_err(Refused::Lookup)?;
     let comment_url = match earlier {
         Some(url) => url,
-        None => {
-            let text = kind.render(pr.author());
-            gh.comment(number, &text)
-                .await
-                .map_err(Refused::CommentFailed)?
-                .unwrap_or_else(|| pr.html_url.clone())
-        }
+        None => gh
+            .comment(number, &text)
+            .await
+            .map_err(Refused::CommentFailed)?
+            .unwrap_or_else(|| pr.html_url.clone()),
     };
 
     match gh.close_pr(number).await {
@@ -629,6 +626,7 @@ mod tests {
         close_status: StatusCode,
         /// A standard reply already on the PR, by this login.
         replied_by: Option<&'static str>,
+        replied_with: Kind,
         /// The editor's `permissions` on the repo.
         permissions: Value,
     }
@@ -643,6 +641,7 @@ mod tests {
                 garbled_comment: false,
                 close_status: StatusCode::OK,
                 replied_by: None,
+                replied_with: Kind::Accepted,
                 permissions: json!({ "admin": false, "maintain": false, "push": false, "triage": true, "pull": true }),
             }
         }
@@ -673,7 +672,7 @@ mod tests {
                 if let Some(login) = mock.replied_by {
                     comments.push(json!({
                         "html_url": "https://github.com/rust-lang/this-week-in-rust/pull/42#issuecomment-0",
-                        "body": format!("{}\n", Kind::NotAccepted.render("alice")),
+                        "body": format!("{}\n", mock.replied_with.render("alice")),
                         "user": { "login": login },
                     }));
                 }
@@ -777,6 +776,22 @@ mod tests {
         assert_eq!(
             (&w[0].method, w[0].path.as_str()),
             (&Method::PATCH, PR_PATH)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_other_reply_doesnt_count() {
+        let mock = Mock {
+            replied_by: Some("editor"),
+            replied_with: Kind::NotAccepted,
+            ..Default::default()
+        };
+        let (_, log) = run(mock, 42).await;
+        let w = writes(&log);
+        assert_eq!(w.len(), 2, "{log:?}");
+        assert_eq!(
+            w[0].body,
+            Some(json!({ "body": Kind::Accepted.render("alice") }))
         );
     }
 
