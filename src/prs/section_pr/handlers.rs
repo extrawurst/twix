@@ -13,7 +13,7 @@ use serde::Deserialize;
 use super::{
     open::{Opened, Refused, open, prepare},
     plan::{Merged, Skipped},
-    snapshot::{Link, Snapshot, Target, head_key, load},
+    snapshot::{Link, Snapshot, Target, head_key, load, taken_key, taken_value},
 };
 use crate::{
     AppError, AppState, auth,
@@ -473,14 +473,26 @@ async fn record(
         Err(_) => None,
     };
     if let Some(head) = pushed {
+        let (repo, branch) = (snap.target.repo(), snap.branch());
         let saved = async {
             let mut conn = state.pool.get().await?;
-            let key = head_key(snap.target.repo(), &snap.branch());
-            store::app_state_set(&mut conn, &key, head).await
+            store::app_state_set(&mut conn, &head_key(repo, &branch), head).await
         }
         .await;
         if let Err(e) = saved {
             tracing::error!(error = ?e, %head, "section branch head not saved");
+        }
+        // A fork PR is only recorded once the sync finds it; it still needs this run's cutoff.
+        if matches!(snap.target, Target::Fork(_)) {
+            let saved = async {
+                let mut conn = state.pool.get().await?;
+                let value = taken_value(head, snap.taken_at);
+                store::app_state_set(&mut conn, &taken_key(repo, &branch), &value).await
+            }
+            .await;
+            if let Err(e) = saved {
+                tracing::warn!(error = ?e, %head, "section branch read time not saved");
+            }
         }
     }
     // Keep the home page and the preview in step with what this run found about the fork.
@@ -521,6 +533,7 @@ async fn record(
             branch: &snap.branch(),
             editor_id,
             head_sha: &o.head_sha,
+            taken_at: snap.taken_at,
         };
         store::record_section_pr(&mut conn, &new).await
     }

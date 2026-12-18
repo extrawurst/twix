@@ -7,7 +7,7 @@ use diesel_async::{AsyncConnection, RunQueryDsl};
 
 use super::*;
 use crate::db::Role;
-use crate::schema::{pr_link_ratings, pr_links, ratings, users};
+use crate::schema::{items, pr_link_ratings, pr_links, ratings, users};
 
 /// A connection inside a test transaction; None when no test database is configured.
 async fn test_conn() -> Option<AsyncPgConnection> {
@@ -303,6 +303,7 @@ async fn section_prs_against_postgres() {
         branch: "community-updates-99998",
         editor_id,
         head_sha: "abc",
+        taken_at: chrono::Utc::now(),
     };
     record_section_pr(conn, &record(999_991, ed)).await.unwrap();
     let rows = draft_items(conn, draft, ed).await.unwrap();
@@ -825,24 +826,33 @@ async fn a_section_pr_opened_from_a_fork_is_recorded_once() {
         rows_of(conn, 999_980).await,
         [("zz-fork-contrib".into(), false)]
     );
+    let taken = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
     // Logins are matched case-insensitively; an unknown account or issue records nothing.
     assert!(
-        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "nobody-zz", 99_996)
+        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "nobody-zz", 99_996, None)
             .await
             .unwrap()
     );
     assert!(
-        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "zz-forker", 12_345_678)
+        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "zz-forker", 12_345_678, None)
             .await
             .unwrap()
     );
     assert!(
-        adopt_fork_section_pr(conn, 999_980, branch, "c1", "ZZ-Forker", 99_996)
-            .await
-            .unwrap()
+        adopt_fork_section_pr(
+            conn,
+            999_980,
+            branch,
+            "c1",
+            "ZZ-Forker",
+            99_996,
+            Some(taken)
+        )
+        .await
+        .unwrap()
     );
     assert!(
-        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "zz-forker", 99_996)
+        !adopt_fork_section_pr(conn, 999_980, branch, "c1", "zz-forker", 99_996, None)
             .await
             .unwrap()
     );
@@ -851,12 +861,14 @@ async fn a_section_pr_opened_from_a_fork_is_recorded_once() {
         (pr.pr_number, pr.opened_by.as_str()),
         (999_980, "zz-forker")
     );
+    // Its cutoff for late links is when the pushed links were read, not when it was found.
+    assert_eq!(pr.updated_at, taken);
     assert!(pr.locks_voting());
     // Picking it up compiled the earlier rows.
     assert_eq!(rows_of(conn, 999_980).await, [("zz-forker".into(), true)]);
     // A second fork PR for the same issue waits while the first is open.
     assert!(
-        !adopt_fork_section_pr(conn, 999_981, branch, "c2", "zz-forker", 99_996)
+        !adopt_fork_section_pr(conn, 999_981, branch, "c2", "zz-forker", 99_996, None)
             .await
             .unwrap()
     );
@@ -1261,4 +1273,154 @@ async fn only_an_editor_author_approves_a_pr_merged_with_other_commits() {
         .collect();
     assert!(editors.contains(&"zz-fix-editor".to_string()));
     assert!(!editors.contains(&"zz-fix-bulker".to_string()));
+}
+
+#[tokio::test]
+async fn links_submitted_after_the_section_pr_move_to_the_next_draft() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+    let ed = editor(conn, "zz-late-editor", Role::Editor).await;
+    let day = chrono::NaiveDate::MAX;
+    let published = upsert_issue(
+        conn,
+        "9999-12-24-zz-late.md",
+        Some(99_990),
+        day - chrono::Days::new(7),
+        false,
+    )
+    .await
+    .unwrap();
+    let pushed = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+    record_section_pr(
+        conn,
+        &NewSectionPr {
+            issue_id: published,
+            pr_number: 999_981,
+            branch: "zz-late",
+            editor_id: ed,
+            head_sha: "abc",
+            taken_at: pushed,
+        },
+    )
+    .await
+    .unwrap();
+
+    let add = async |conn: &mut Conn, key: &str, by: Option<i32>, hours: i64| {
+        let id = insert_item(
+            conn,
+            &NewItem {
+                issue_id: published,
+                url: format!("https://{key}"),
+                url_key: key.into(),
+                domain: "zz-late.example".into(),
+                title: key.into(),
+                category: "Research".into(),
+                tags: String::new(),
+                author_github: None,
+                submitted_by: by,
+                source_key: Some(key.into()),
+            },
+        )
+        .await
+        .unwrap();
+        diesel::sql_query("UPDATE items SET created_at = $1 WHERE id = $2")
+            .bind::<diesel::sql_types::Timestamptz, _>(pushed + chrono::Duration::hours(hours))
+            .bind::<diesel::sql_types::Int4, _>(id)
+            .execute(conn)
+            .await
+            .unwrap();
+        id
+    };
+    let early = add(conn, "zz-late.example/early", Some(ed), -1).await;
+    let late = add(conn, "zz-late.example/late", Some(ed), 1).await;
+    let imported = add(conn, "zz-late.example/imported", None, 1).await;
+    let kept = add(conn, "zz-late.example/kept", Some(ed), 1).await;
+    let twice = add(conn, "zz-late.example/twice", Some(ed), 1).await;
+    let denied = add(conn, "zz-late.example/denied", Some(ed), 1).await;
+    let edited = add(conn, "zz-late.example/edited", Some(ed), 1).await;
+    diesel::sql_query("UPDATE items SET url_key = 'zz-late.example/edited-new' WHERE id = $1")
+        .bind::<diesel::sql_types::Int4, _>(edited)
+        .execute(conn)
+        .await
+        .unwrap();
+    toggle_vote(conn, VoteOn::Item(late), ed, Verdict::Accepted)
+        .await
+        .unwrap();
+    toggle_vote(conn, VoteOn::Item(denied), ed, Verdict::Denied)
+        .await
+        .unwrap();
+
+    // Published without the late links; before the next draft exists, nothing can move.
+    upsert_issue(
+        conn,
+        "9999-12-24-zz-late.md",
+        Some(99_990),
+        day - chrono::Days::new(7),
+        true,
+    )
+    .await
+    .unwrap();
+    mark_dropped(conn, published, &["zz-late.example/kept".into()])
+        .await
+        .unwrap();
+    assert_eq!(carry_late_links(conn).await.unwrap(), 0);
+
+    let draft = upsert_issue(conn, "9999-12-31-zz-late.md", Some(99_991), day, false)
+        .await
+        .unwrap();
+    // Already in the next draft, the second also under the link's original key.
+    for key in ["zz-late.example/twice", "zz-late.example/edited"] {
+        insert_item(
+            conn,
+            &NewItem {
+                issue_id: draft,
+                url: format!("https://{key}"),
+                url_key: key.into(),
+                domain: "zz-late.example".into(),
+                title: key.into(),
+                category: "Research".into(),
+                tags: String::new(),
+                author_github: None,
+                submitted_by: Some(ed),
+                source_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // While twix's section PR isn't merged, the issue may have come out another way.
+    set_section_pr_state(conn, 999_981, PrState::Closed)
+        .await
+        .unwrap();
+    assert_eq!(carry_late_links(conn).await.unwrap(), 0);
+    set_section_pr_state(conn, 999_981, PrState::Merged)
+        .await
+        .unwrap();
+    assert_eq!(carry_late_links(conn).await.unwrap(), 1);
+    assert_eq!(carry_late_links(conn).await.unwrap(), 0);
+
+    let where_is = async |conn: &mut Conn, id: i32| -> (i32, bool) {
+        items::table
+            .find(id)
+            .select((items::issue_id, items::dropped))
+            .first(conn)
+            .await
+            .unwrap()
+    };
+    assert_eq!(where_is(conn, late).await, (draft, false));
+    assert_eq!(where_is(conn, early).await, (published, true));
+    assert_eq!(where_is(conn, imported).await, (published, true));
+    assert_eq!(where_is(conn, kept).await, (published, false));
+    assert_eq!(where_is(conn, twice).await, (published, true));
+    assert_eq!(where_is(conn, denied).await, (published, true));
+    assert_eq!(where_is(conn, edited).await, (published, true));
+    let votes: i64 = ratings::table
+        .filter(ratings::item_id.eq(late))
+        .count()
+        .get_result(conn)
+        .await
+        .unwrap();
+    assert_eq!(votes, 1);
 }

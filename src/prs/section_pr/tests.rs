@@ -109,6 +109,7 @@ fn snapshot() -> Snapshot {
         target: Target::Upstream,
         pushed_head: Some("old".into()),
         open_section_pr: None,
+        taken_at: chrono::Utc::now(),
         prs: vec![
             pr(101, "alice", &["alice.example/post"]),
             pr(102, "bob", &["bob.example/post"]),
@@ -1070,4 +1071,13 @@ fn purpose_round_trips_and_rejects_garbage() {
     ] {
         assert_eq!(Pending::parse(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn a_saved_read_time_only_counts_for_its_own_push() {
+    let at = chrono::Utc::now();
+    let saved = taken_value("c1", at);
+    assert_eq!(taken_at(&saved, "c1"), Some(at));
+    assert_eq!(taken_at(&saved, "c2"), None);
+    assert_eq!(taken_at("c1", "c1"), None);
 }

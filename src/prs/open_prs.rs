@@ -335,6 +335,9 @@ async fn adopt_fork_section_prs(
         if store::app_state_get(conn, &key).await?.as_deref() != Some(pr.head.sha.as_str()) {
             continue;
         }
+        let taken_at = store::app_state_get(conn, &section_pr::taken_key(fork, &pr.head.branch))
+            .await?
+            .and_then(|saved| section_pr::taken_at(&saved, &pr.head.sha));
         if store::adopt_fork_section_pr(
             conn,
             pr.number,
@@ -342,6 +345,7 @@ async fn adopt_fork_section_prs(
             &pr.head.sha,
             owner,
             issue,
+            taken_at,
         )
         .await?
         {

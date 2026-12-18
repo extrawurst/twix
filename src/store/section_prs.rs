@@ -106,6 +106,8 @@ pub struct NewSectionPr<'a> {
     pub branch: &'a str,
     pub editor_id: i32,
     pub head_sha: &'a str,
+    /// When the links it carries were read: later ones aren't in it.
+    pub taken_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// After GitHub accepted the section PR: records it (a new PR number adds a row). Its links get
@@ -113,12 +115,13 @@ pub struct NewSectionPr<'a> {
 pub async fn record_section_pr(conn: &mut Conn, pr: &NewSectionPr<'_>) -> Result<()> {
     conn.transaction::<_, anyhow::Error, _>(async |conn| {
         diesel::sql_query(
-            "INSERT INTO section_prs (issue_id, pr_number, branch, opened_by, updated_by, head_sha)
-         VALUES ($1, $2, $3, $4, $4, $5)
+            "INSERT INTO section_prs (issue_id, pr_number, branch, opened_by, updated_by, head_sha,
+                                     updated_at)
+         VALUES ($1, $2, $3, $4, $4, $5, $6)
          ON CONFLICT (pr_number) DO UPDATE SET
             branch = EXCLUDED.branch,
             updated_by = EXCLUDED.updated_by,
-            updated_at = now(),
+            updated_at = EXCLUDED.updated_at,
             head_sha = EXCLUDED.head_sha,
             state = 'OPEN'",
         )
@@ -127,6 +130,7 @@ pub async fn record_section_pr(conn: &mut Conn, pr: &NewSectionPr<'_>) -> Result
         .bind::<Text, _>(pr.branch)
         .bind::<Int4, _>(pr.editor_id)
         .bind::<Text, _>(pr.head_sha)
+        .bind::<Timestamptz, _>(pr.taken_at)
         .execute(conn)
         .await?;
         compile_section_rows(conn, Some(pr.pr_number)).await
@@ -154,7 +158,7 @@ pub(super) async fn compile_section_rows(conn: &mut Conn, pr_number: Option<i32>
 
 /// Records a section PR that an editor opened on GitHub from the branch twix pushed to their
 /// fork, `owner`'s. False if it was already recorded, there's no such issue or editor, or another
-/// section PR for the issue is still open.
+/// section PR for the issue is still open. `taken_at` as in `NewSectionPr`, if it was saved.
 pub async fn adopt_fork_section_pr(
     conn: &mut Conn,
     pr_number: i32,
@@ -162,11 +166,13 @@ pub async fn adopt_fork_section_pr(
     head_sha: &str,
     owner: &str,
     issue_number: i32,
+    taken_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<bool> {
     conn.transaction::<_, anyhow::Error, _>(async |conn| {
         let added = diesel::sql_query(
-            "INSERT INTO section_prs (issue_id, pr_number, branch, opened_by, updated_by, head_sha)
-             SELECT i.id, $1, $2, u.id, u.id, $3 FROM issues i, users u
+            "INSERT INTO section_prs (issue_id, pr_number, branch, opened_by, updated_by, head_sha,
+                                     updated_at)
+             SELECT i.id, $1, $2, u.id, u.id, $3, coalesce($6, now()) FROM issues i, users u
              WHERE i.number = $4 AND lower(u.github_login) = lower($5)
                AND NOT EXISTS (SELECT 1 FROM section_prs s
                                WHERE s.issue_id = i.id AND s.state = 'OPEN' AND s.pr_number <> $1)
@@ -177,6 +183,7 @@ pub async fn adopt_fork_section_pr(
         .bind::<Text, _>(head_sha)
         .bind::<Int4, _>(issue_number)
         .bind::<Text, _>(owner)
+        .bind::<Nullable<Timestamptz>, _>(taken_at)
         .execute(conn)
         .await?;
         if added > 0 {

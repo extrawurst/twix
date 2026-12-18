@@ -13,7 +13,7 @@ use diesel_async::{AsyncConnection, RunQueryDsl};
 
 use super::{
     Conn, Verdict,
-    credit::{vote_columns, voter_join},
+    credit::{VOTER_COUNTS, vote_columns, voter_join},
 };
 use crate::schema::{issues, items, ratings};
 
@@ -151,6 +151,35 @@ pub async fn mark_dropped(conn: &mut Conn, issue_id: i32, kept: &[String]) -> Re
     )
     .bind::<Int4, _>(issue_id)
     .bind::<Array<Text>, _>(kept)
+    .execute(conn)
+    .await?)
+}
+
+/// Links submitted here after the links of the latest published issue's merged section PR were
+/// read couldn't be in it, so instead of staying dropped they move on to the next draft, votes
+/// and all. Imported links (no `submitted_by`) were left out in git on purpose and, like denied
+/// ones, stay dropped. Without a merged section PR the issue came out another way: nothing moves.
+pub async fn carry_late_links(conn: &mut Conn) -> Result<usize> {
+    Ok(diesel::sql_query(format!(
+        "WITH src AS (
+             SELECT i.id, i.date,
+                    (SELECT max(s.updated_at) FROM section_prs s
+                     WHERE s.issue_id = i.id AND s.state = 'MERGED') AS pushed
+             FROM issues i WHERE i.published ORDER BY i.date DESC LIMIT 1
+         ), dst AS (
+             SELECT d.id FROM issues d, src
+             WHERE NOT d.published AND d.date > src.date ORDER BY d.date DESC LIMIT 1
+         )
+         UPDATE items it SET issue_id = dst.id, dropped = false
+         FROM src, dst
+         WHERE it.issue_id = src.id AND it.dropped AND it.submitted_by IS NOT NULL
+           AND it.created_at > src.pushed
+           AND NOT EXISTS (SELECT 1 FROM items o WHERE o.issue_id = dst.id
+                           AND (o.url_key IN (it.url_key, it.source_key)
+                                OR o.source_key IN (it.url_key, it.source_key)))
+           AND NOT EXISTS (SELECT 1 FROM ratings r JOIN users voter ON voter.id = r.editor_id
+                           WHERE r.item_id = it.id AND r.verdict = 'denied' AND {VOTER_COUNTS})"
+    ))
     .execute(conn)
     .await?)
 }
