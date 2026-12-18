@@ -9,6 +9,8 @@ pub struct Config {
     pub database_url: String,
     pub editor_whitelist: Vec<String>,
     pub port: u16,
+    /// Serves Prometheus metrics on this port when set; keep it off the public ingress.
+    pub metrics_port: Option<u16>,
     /// Debug builds only: sign in as this handle without GitHub, for local testing.
     pub dev_login: Option<String>,
 }
@@ -58,6 +60,15 @@ impl Config {
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(3000),
+            // A typo must fail loudly: silently missing metrics mean alerts that never fire.
+            metrics_port: match std::env::var("METRICS_PORT") {
+                Ok(p) if !p.trim().is_empty() => Some(
+                    p.trim()
+                        .parse()
+                        .context("METRICS_PORT is not a port number")?,
+                ),
+                _ => None,
+            },
             dev_login,
         })
     }

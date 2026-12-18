@@ -46,9 +46,12 @@ pub async fn import_if_draft_changed(state: &AppState) -> Result<Option<String>>
     else {
         return Ok(None);
     };
-    let summary = run(state, false).await?;
+    let summary = run(state, false)
+        .await
+        .inspect_err(|_| crate::metrics::draft_import(false))?;
     // Only after a successful import, so a failed one is retried next time.
     *DRAFT_ETAG.lock().unwrap_or_else(PoisonError::into_inner) = etag;
+    crate::metrics::draft_import(true);
     Ok(Some(summary))
 }
 

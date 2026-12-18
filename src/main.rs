@@ -19,6 +19,7 @@ mod issues;
 mod items;
 mod job;
 mod links;
+mod metrics;
 mod open_prs;
 mod schema;
 mod section_pr;
@@ -96,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env()?;
+    metrics::init();
     let pool = init_db(&config.database_url).await?;
     db::seed_users(&pool, &config.editor_whitelist).await?;
     tracing::info!(editors = ?config.editor_whitelist, "database ready");
@@ -150,6 +152,17 @@ async fn main() -> anyhow::Result<()> {
         None => "0.0.0.0",
     };
     open_prs::spawn_loop(state.clone());
+    metrics::spawn_upkeep();
+    // A port of its own, so the public ingress never serves it.
+    if let Some(metrics_port) = state.config.metrics_port {
+        let listener = tokio::net::TcpListener::bind((host, metrics_port)).await?;
+        tracing::info!("metrics on http://localhost:{metrics_port}/metrics");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, metrics::router()).await {
+                tracing::error!(error = ?e, "metrics server stopped");
+            }
+        });
+    }
 
     let app = app(state);
 
@@ -234,6 +247,7 @@ fn app(state: AppState) -> Router {
     public
         .merge(members)
         .layer(axum::middleware::from_fn(guard))
+        .layer(metrics::layer())
         .with_state(state)
 }
 
@@ -354,6 +368,7 @@ mod tests {
             database_url: String::new(),
             editor_whitelist: vec![],
             port: 0,
+            metrics_port: None,
             dev_login: None,
         };
         let state = AppState {
@@ -486,6 +501,22 @@ mod tests {
                 .execute(&mut conn)
                 .await
                 .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_are_counted_per_route_and_probes_as_unmatched() {
+        let base = serve().await;
+        let http = client();
+        for path in ["/login", "/wp-login.php", "/healthz", "/static/app.css"] {
+            http.get(format!("{base}{path}")).send().await.unwrap();
+        }
+        let text = metrics::render();
+        assert!(text.contains("endpoint=\"/login\""), "{text}");
+        assert!(text.contains("endpoint=\"unmatched\""), "{text}");
+        assert!(text.contains("# HELP twix_http_requests_total"), "{text}");
+        for ignored in ["wp-login", "/healthz", "/static"] {
+            assert!(!text.contains(ignored), "{ignored}: {text}");
         }
     }
 

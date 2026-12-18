@@ -10,6 +10,7 @@ anyhow = "1.0.105"
 askama = "0.16.1"
 axum = "0.8.9"
 axum-extra = { version = "0.12.6", features = ["cookie-private"] }
+axum-prometheus = "0.11"
 base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["serde", "std"] }
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
@@ -18,6 +19,7 @@ diesel-async = { version = "0.10.1", features = ["postgres", "deadpool", "async-
 diesel_migrations = "2.4.0"
 dotenvy = "0.15.7"
 futures-util = "0.3.34"
+metrics = "0.25"
 rand = "0.10.5"
 reqwest = { version = "0.13.5", features = ["form", "json"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
