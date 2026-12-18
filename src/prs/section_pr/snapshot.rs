@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, Utc};
+
 use crate::{
     AppState,
     github::app::{Diagnosis, OPEN_SECTION_PR},
@@ -71,6 +73,8 @@ pub struct Snapshot {
     pub pushed_head: Option<String>,
     /// Open contributor PRs, by number.
     pub prs: Vec<ContributorPr>,
+    /// When the links were read, by the database's clock.
+    pub taken_at: DateTime<Utc>,
 }
 
 impl Snapshot {
@@ -140,11 +144,34 @@ fn branch_name(number: i32) -> String {
 
 /// app_state key for the commit the section branch in `repo` was last pushed to from here.
 pub fn head_key(repo: &str, branch: &str) -> String {
+    key("section_pr_head", repo, branch)
+}
+
+/// app_state key for when the links of a push to a fork were read, as `taken_value`: its PR is
+/// only recorded once the sync finds it.
+pub fn taken_key(repo: &str, branch: &str) -> String {
+    key("section_pr_taken", repo, branch)
+}
+
+/// The pushed commit and when its links were read.
+pub fn taken_value(head: &str, at: DateTime<Utc>) -> String {
+    format!("{head} {}", at.to_rfc3339())
+}
+
+/// The read time saved by `taken_value`, if it belongs to `head`: a failed save must not lend
+/// an earlier push's time to a later one.
+pub fn taken_at(saved: &str, head: &str) -> Option<DateTime<Utc>> {
+    let (sha, at) = saved.split_once(' ')?;
+    (sha == head).then_some(())?;
+    Some(DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&Utc))
+}
+
+fn key(prefix: &str, repo: &str, branch: &str) -> String {
     if repo.eq_ignore_ascii_case(github::repo()) {
-        format!("section_pr_head:{branch}")
+        format!("{prefix}:{branch}")
     } else {
         // GitHub may spell the fork's owner differently from the login we stored.
-        format!("section_pr_head:{}:{branch}", repo.to_ascii_lowercase())
+        format!("{prefix}:{}:{branch}", repo.to_ascii_lowercase())
     }
 }
 
@@ -202,6 +229,7 @@ pub async fn load(
             draft.source_file
         )));
     };
+    let taken_at = store::db_now(conn).await?;
     let Collected { links, known, .. } = collect(conn, draft.id, editor_id).await?;
     let mut prs: Vec<ContributorPr> = Vec::new();
     for l in store::open_pr_links(conn, editor_id).await? {
@@ -236,6 +264,7 @@ pub async fn load(
         open_section_pr,
         pushed_head,
         prs,
+        taken_at,
     }))
 }
 

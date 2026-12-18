@@ -439,6 +439,7 @@ is the source of truth. twix reads from it, and the export goes back in: pasted 
             <li>Reads the published issues (<code>content/</code>) and the current draft (<code>draft/</code>) into <code>issues</code> and <code>items</code>.</li>
             <li>Runs whenever the <code>draft/</code> folder changes. Checking for changes is cheap, because GitHub answers “nothing changed” and the database stays asleep. Admins can also start it by hand.</li>
             <li>Never deletes anything. Once an issue is out, links missing from its markdown get marked <code>dropped</code>.</li>
+            <li>Except links submitted here after the links of the issue's merged section PR were read: those couldn't be in it, so once the next draft is there they move to it with their votes. Not ones with a ✗.</li>
           </ul>
         </section>
         <section class="card">

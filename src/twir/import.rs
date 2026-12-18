@@ -171,9 +171,16 @@ pub async fn run(state: &AppState, full: bool) -> Result<String> {
         issues += 1;
     }
 
+    // Every run, not only the one that publishes: the next draft may only appear later.
+    let carried = store::carry_late_links(&mut conn).await?;
     let mut summary = format!("Imported {issues} issues with {items} new links.");
     if dropped > 0 {
         summary.push_str(&format!(" {dropped} links not in their published issue."));
+    }
+    if carried > 0 {
+        summary.push_str(&format!(
+            " {carried} links submitted after the section PR moved to the next draft."
+        ));
     }
     if !failed.is_empty() {
         summary.push_str(&format!(" Failed: {}.", failed.join(", ")));

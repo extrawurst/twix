@@ -62,6 +62,14 @@ pub fn is_unique_violation(e: &anyhow::Error) -> bool {
     )
 }
 
+/// The database's clock, which stamps `created_at`; comparing against it avoids app clock skew.
+pub async fn db_now(conn: &mut Conn) -> Result<chrono::DateTime<chrono::Utc>> {
+    Ok(diesel::select(diesel::dsl::now)
+        .get_result::<std::time::SystemTime>(conn)
+        .await?
+        .into())
+}
+
 pub async fn app_state_get(conn: &mut Conn, key: &str) -> Result<Option<String>> {
     use crate::schema::app_state::dsl as a;
     Ok(a::app_state
