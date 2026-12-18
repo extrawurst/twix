@@ -6,6 +6,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{AppState, store::PrState};
 
+pub mod app;
+#[cfg(test)]
+pub mod mock;
 pub mod write;
 
 /// Base URL for calls that take it as a parameter, so tests can point them at a mock.
@@ -427,11 +430,11 @@ mod tests {
     };
     use serde_json::json;
 
+    use super::mock;
     use super::{TokenAnswer, token_answer};
-    use crate::github_mock;
 
     async fn answer(respond: fn() -> Response) -> (TokenAnswer, Option<String>) {
-        let (api, log) = github_mock::serve(move |_, _| respond()).await;
+        let (api, log) = mock::serve(move |_, _| respond()).await;
         let answer = token_answer(&reqwest::Client::new(), &api, "t0ken").await;
         let auth = log.lock().unwrap()[0].auth.clone();
         (answer, auth)

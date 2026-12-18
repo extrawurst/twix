@@ -4,8 +4,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-const CSS: &[u8] = include_bytes!("../static/app.css");
-const JS: &[u8] = include_bytes!("../static/app.js");
+const CSS: &[u8] = include_bytes!("../../static/app.css");
+const JS: &[u8] = include_bytes!("../../static/app.js");
 
 /// Content hashes for `app.css?v=…`/`app.js?v=…`, so a deploy busts browser caches immediately.
 pub const CSS_VERSION: u64 = fnv1a(CSS);
@@ -28,7 +28,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     (
         "logo.png",
         "image/png",
-        include_bytes!("../static/logo.png"),
+        include_bytes!("../../static/logo.png"),
     ),
 ];
 

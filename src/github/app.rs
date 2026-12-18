@@ -375,7 +375,7 @@ mod tests {
                 "/user/installations/7/repositories",
                 get(move || async move { Json(repos) }),
             );
-        crate::github_mock::listen(app).await
+        github::mock::listen(app).await
     }
 
     fn install(owner: &str, selection: &str, prs: &str) -> Value {

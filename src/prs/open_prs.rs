@@ -13,9 +13,10 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use crate::{
-    AppState, git, github, history, import, links, metrics, section_pr,
+    AppState, github, links, metrics,
+    prs::{history, section_pr},
     store::{self, PrState},
-    twir,
+    twir::{self, git, import},
 };
 
 pub const INTERVAL: Duration = Duration::from_mins(10);
@@ -583,10 +584,9 @@ async fn fetch(dir: &Path, prs: &[github::Pr]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github_mock;
 
     fn from_fork(author: &str, fork: &str, branch: &str) -> github::Pr {
-        let mut pr = github_mock::pr(7);
+        let mut pr = github::mock::pr(7);
         pr["user"]["login"] = author.into();
         pr["head"]["ref"] = branch.into();
         pr["head"]["repo"] = serde_json::json!({ "full_name": fork });
@@ -612,7 +612,7 @@ mod tests {
             None
         );
         assert_eq!(
-            fork_section_candidate(&serde_json::from_value(github_mock::pr(7)).unwrap()),
+            fork_section_candidate(&serde_json::from_value(github::mock::pr(7)).unwrap()),
             None
         );
     }

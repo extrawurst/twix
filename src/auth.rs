@@ -69,12 +69,12 @@ fn cookie(state: &AppState, name: &'static str, value: String) -> Cookie<'static
 struct LandingPage {
     me: Option<db::User>,
     /// Signed-in visitors only: the last GitHub App check, None before the first one.
-    app: Option<crate::github_app::Diagnosis>,
+    app: Option<github::app::Diagnosis>,
     checked_ago: String,
     /// Per feature: None until checked, else what's missing.
-    features: Vec<(&'static crate::github_app::Feature, Option<Vec<String>>)>,
+    features: Vec<(&'static github::app::Feature, Option<Vec<String>>)>,
     /// The signed-in editor's fork, which the section PR uses until the app is on the TWIR repo.
-    fork: Option<crate::github_app::ForkCheck>,
+    fork: Option<github::app::ForkCheck>,
     check_failed: bool,
     /// Checked in the last few minutes, e.g. at this sign-in: no need to offer "Check now".
     fresh: bool,
@@ -121,13 +121,13 @@ pub async fn login_page(
     if let Some(me) = &me
         && let Ok(mut conn) = state.pool.get().await
     {
-        app = crate::github_app::load(&mut conn).await.ok().flatten();
+        app = github::app::load(&mut conn).await.ok().flatten();
         let upstream = app
             .as_ref()
-            .is_some_and(|d| d.allows(&crate::github_app::OPEN_SECTION_PR));
+            .is_some_and(|d| d.allows(&github::app::OPEN_SECTION_PR));
         if me.can_edit() && !upstream {
             fork_needed = true;
-            fork = crate::github_app::load_fork(&mut conn, &me.github_login)
+            fork = github::app::load_fork(&mut conn, &me.github_login)
                 .await
                 .ok()
                 .flatten();
@@ -135,13 +135,13 @@ pub async fn login_page(
     }
     let checked_ago = app
         .as_ref()
-        .map_or_default(|d| crate::items::ago(chrono::Utc::now() - d.checked_at));
+        .map_or_default(|d| crate::pages::items::ago(chrono::Utc::now() - d.checked_at));
     // A fork that couldn't be looked at keeps "Check now" on offer: the preview points here.
     let fresh = app
         .as_ref()
         .is_some_and(|d| chrono::Utc::now() - d.checked_at < chrono::TimeDelta::minutes(5))
         && (fork.is_some() || !fork_needed);
-    let features = crate::github_app::FEATURES
+    let features = github::app::FEATURES
         .iter()
         .map(|f| (f, app.as_ref().map(|d| d.missing(f.needs))))
         .collect();
@@ -284,29 +284,35 @@ pub async fn callback(
         Some(user) => {
             tracing::info!(login = %user.github_login, "editor signed in");
             let jar = jar.add(cookie(&state, SESSION_COOKIE, session_value(user.id)));
-            if let Some(close) = purpose.as_deref().and_then(crate::close_pr::Pending::parse) {
-                let res = crate::close_pr::finish(&state, &user, &access_token, close).await?;
+            if let Some(close) = purpose
+                .as_deref()
+                .and_then(crate::prs::close_pr::Pending::parse)
+            {
+                let res = crate::prs::close_pr::finish(&state, &user, &access_token, close).await?;
                 return Ok((jar, res).into_response());
             }
             if let Some(p) = purpose
                 .as_deref()
-                .and_then(crate::section_pr::Pending::parse)
+                .and_then(crate::prs::section_pr::Pending::parse)
             {
-                let res = crate::section_pr::finish(&state, &user, &access_token, p).await?;
+                let res = crate::prs::section_pr::finish(&state, &user, &access_token, p).await?;
                 return Ok((jar, res).into_response());
             }
             if purpose.as_deref() == Some(PURPOSE_PR_SCAN) {
                 if !user.is_admin() {
                     return Ok((StatusCode::FORBIDDEN, jar, "Admins only.").into_response());
                 }
-                let _ =
-                    crate::history::spawn(state.clone(), Some(access_token), &user.github_login);
+                let _ = crate::prs::history::spawn(
+                    state.clone(),
+                    Some(access_token),
+                    &user.github_login,
+                );
                 return Ok((jar, Redirect::to("/admin#history")).into_response());
             }
             // A plain sign-in (no purpose) or "Check now": both wait for the GitHub App check.
             match purpose.as_deref() {
                 None | Some(PURPOSE_APP_CHECK) => {
-                    let to = crate::github_app::check(&state, &user, &access_token).await;
+                    let to = github::app::check(&state, &user, &access_token).await;
                     Ok((jar, Redirect::to(to)).into_response())
                 }
                 Some(other) => {

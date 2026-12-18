@@ -528,14 +528,16 @@ async fn section_prs_against_postgres() {
     toggle_vote(conn, VoteOn::PrLink(denied_pr), other, Verdict::Denied)
         .await
         .unwrap();
-    let c = crate::section_pr::collect(conn, draft, ed).await.unwrap();
+    let c = crate::prs::section_pr::collect(conn, draft, ed)
+        .await
+        .unwrap();
     let ours: Vec<_> = c
         .links
         .iter()
         .filter(|l| l.keys[0].starts_with("zz-sec."))
         .map(|l| (l.keys[0].as_str(), l.source))
         .collect();
-    use crate::section_pr::Source;
+    use crate::prs::section_pr::Source;
     assert_eq!(
         ours,
         [

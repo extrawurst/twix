@@ -10,11 +10,11 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::{
-    AppState, git,
+    AppState,
     github::{self, Auth},
     job, links,
     store::{self, PrState},
-    twir,
+    twir::{self, git},
 };
 
 const SINCE_KEY: &str = "pr_scan_since";
@@ -167,7 +167,7 @@ async fn scan(state: &AppState, dir: &Path, prs: &[Pr]) -> Result<Vec<store::New
             .filter(|p| p.merged_by.is_some())
             .filter(|p| {
                 p.head_ref_name
-                    .starts_with(crate::section_pr::BRANCH_PREFIX)
+                    .starts_with(crate::prs::section_pr::BRANCH_PREFIX)
             })
             .map(|p| p.head_ref_oid.clone()),
     );

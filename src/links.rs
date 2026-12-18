@@ -2,6 +2,9 @@
 
 use std::cmp::Reverse;
 
+pub mod fetch;
+pub mod suggest;
+
 use url::Url;
 
 /// Query params that only track the click and never change the page.

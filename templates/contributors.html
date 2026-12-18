@@ -26,7 +26,7 @@
     <td><a href="/community/contributors/{{ r.login }}">@{{ r.login }}</a></td>
     <td class="num">{% call m::num(r.accepted) %}{% endcall %}</td>
     <td class="num">{% if r.rejected > 0 %}<span class="rejected">{{ r.rejected }}</span>{% else %}<span class="muted">0</span>{% endif %}</td>
-    <td class="num">{% if let Some(x) = r.rate %}<span class="{{ crate::view::rate_class(r.accepted, r.rejected) }}">{{ x }}</span>{% else %}<span class="muted">–</span>{% endif %}</td>
+    <td class="num">{% if let Some(x) = r.rate %}<span class="{{ crate::pages::view::rate_class(r.accepted, r.rejected) }}">{{ x }}</span>{% else %}<span class="muted">–</span>{% endif %}</td>
     <td class="num">{% call m::num(r.authored) %}{% endcall %}</td>
     <td class="num">{% call m::num(r.approved) %}{% endcall %}</td>
   </tr>

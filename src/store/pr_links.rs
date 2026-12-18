@@ -18,7 +18,7 @@ use super::{
     current_draft,
 };
 use crate::{
-    close_pr,
+    prs::close_pr,
     schema::{pr_link_ratings, pr_links},
 };
 

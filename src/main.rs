@@ -1,36 +1,22 @@
-mod admin;
-mod assets;
 mod auth;
-mod close_pr;
 mod config;
 mod db;
-mod export;
-mod fetch;
-mod git;
 mod github;
-mod github_app;
-#[cfg(test)]
-mod github_mock;
-mod guide;
-mod history;
-mod import;
-mod issues;
-mod items;
 mod job;
 mod links;
 mod metrics;
-mod open_prs;
+mod pages;
+mod prs;
 mod schema;
-mod section_pr;
-mod sources;
 mod store;
-mod suggest;
 mod twir;
-mod users;
-mod view;
-mod write_job;
 
 use std::sync::Arc;
+
+use links::fetch;
+use pages::{admin, assets, guide, issues, items, sources, users};
+use prs::{close_pr, history, open_prs, section_pr};
+use twir::{export, import};
 
 use askama::Template;
 use axum::{
@@ -232,7 +218,7 @@ fn app(state: AppState) -> Router {
         .route("/community/guide", get(guide::show))
         .route("/community/issues", get(issues::archive))
         .route("/community/issues/{id}", get(issues::show))
-        .route("/github-app/check", post(github_app::start))
+        .route("/github-app/check", post(github::app::start))
         .route("/users", get(users::show).post(users::add))
         .route("/users/{id}/role", post(users::set_role))
         .route("/users/{id}/deactivate", post(users::deactivate))

@@ -8,7 +8,8 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    AppError, AppState, auth::SignedIn, db, page, store, twir::CATEGORIES, view::published_url,
+    AppError, AppState, auth::SignedIn, db, page, pages::view::published_url, store,
+    twir::CATEGORIES,
 };
 
 struct Row {
