@@ -1081,16 +1081,32 @@ async fn the_first_merge_names_the_approver() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].approver.as_deref(), Some("zz-mrg-early"));
 
-    // A contributor's bulk PR carried by an editor's PR: GitHub marks it merged, with no merger,
-    // in the same second. The editor PR's author approved it, not the contributor.
+    // An editor's bulk PR carried by another editor's PR: GitHub marks it merged, with no
+    // merger, in the same second. The carrying PR names the approver. Both count as editors by
+    // having merged other PRs.
+    let merged_other = |pr: i32, by: &str| NewPrSubmission {
+        pr_state: PrState::Merged,
+        merged_by: Some(by.into()),
+        ..submission(pr, "zz-mrg.example/other", &format!("m{pr}"), 1)
+    };
+    replace_pr_submissions(
+        conn,
+        Some(&[999_962, 999_963]),
+        &[
+            merged_other(999_962, "zz-mrg-editor"),
+            merged_other(999_963, "zz-mrg-batcher"),
+        ],
+    )
+    .await
+    .unwrap();
     let at = |h| Some(chrono::Utc.with_ymd_and_hms(2026, 12, 3, h, 0, 0).unwrap());
     replace_pr_submissions(
         conn,
         Some(&[999_960, 999_961]),
         &[
             NewPrSubmission {
-                github_login: "zz-mrg-contrib".into(),
-                pr_author: "zz-mrg-contrib".into(),
+                github_login: "zz-mrg-batcher".into(),
+                pr_author: "zz-mrg-batcher".into(),
                 pr_state: PrState::Merged,
                 bulk: true,
                 pr_merged_at: at(1),
@@ -1112,4 +1128,142 @@ async fn the_first_merge_names_the_approver() {
         .await
         .unwrap();
     assert_eq!(carried[0].approver.as_deref(), Some("zz-mrg-editor"));
+}
+
+#[tokio::test]
+async fn only_an_editor_author_approves_a_pr_merged_with_other_commits() {
+    let Some(mut conn) = test_conn().await else {
+        return;
+    };
+    let conn = &mut conn;
+    let draft = upsert_issue(
+        conn,
+        "9999-12-28-zz-fix.md",
+        None,
+        chrono::NaiveDate::from_ymd_opt(9999, 12, 28).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    for key in [
+        "zz-fix.example/fixup",
+        "zz-fix.example/batch",
+        "zz-fix.example/outsider",
+        "zz-fix.example/bulk",
+    ] {
+        insert_item(
+            conn,
+            &NewItem {
+                issue_id: draft,
+                url: format!("https://{key}"),
+                url_key: key.into(),
+                domain: "zz-fix.example".into(),
+                title: key.into(),
+                category: "Research".into(),
+                tags: String::new(),
+                author_github: None,
+                submitted_by: None,
+                source_key: Some(key.into()),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // An editor pushed a fixup onto a contributor's PR and merged it; another editor's PR carried
+    // a contributor's commit. Both editors have merged PRs, the contributor hasn't.
+    let merged = |pr: i32, key: &str, login: &str, author: &str, by: &str| NewPrSubmission {
+        github_login: login.into(),
+        pr_author: author.into(),
+        pr_state: PrState::Merged,
+        merged_by: Some(by.into()),
+        ..submission(pr, key, &format!("f{pr}"), 1)
+    };
+    replace_pr_submissions(
+        conn,
+        Some(&[999_950, 999_951, 999_953, 999_954]),
+        &[
+            merged(
+                999_950,
+                "zz-fix.example/fixup",
+                "zz-fix-editor",
+                "zz-fix-contrib",
+                "zz-fix-editor",
+            ),
+            merged(
+                999_951,
+                "zz-fix.example/batch",
+                "zz-fix-contrib",
+                "zz-fix-batcher",
+                "zz-fix-editor",
+            ),
+            // Someone's PR that carries a contributor's commit, but they're no editor.
+            merged(
+                999_953,
+                "zz-fix.example/outsider",
+                "zz-fix-contrib",
+                "zz-fix-outsider",
+                "zz-fix-editor",
+            ),
+            // A contributor's own commit adding many links: bulk, but they're no editor.
+            NewPrSubmission {
+                bulk: true,
+                ..merged(
+                    999_954,
+                    "zz-fix.example/bulk",
+                    "zz-fix-bulker",
+                    "zz-fix-bulker",
+                    "zz-fix-editor",
+                )
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    // The batcher counts as an editor once they've merged something.
+    replace_pr_submissions(
+        conn,
+        Some(&[999_952]),
+        &[merged(
+            999_952,
+            "zz-fix.example/other",
+            "zz-fix-x",
+            "zz-fix-x",
+            "zz-fix-batcher",
+        )],
+    )
+    .await
+    .unwrap();
+    let rows = history(conn, HistoryBy::Domain("zz-fix.example"), None, 10)
+        .await
+        .unwrap();
+    let approver = |title: &str| {
+        rows.iter()
+            .find(|h| h.title == title)
+            .and_then(|h| h.approver.clone())
+    };
+    assert_eq!(
+        approver("zz-fix.example/fixup").as_deref(),
+        Some("zz-fix-editor"),
+        "{rows:?}"
+    );
+    assert_eq!(
+        approver("zz-fix.example/batch").as_deref(),
+        Some("zz-fix-batcher")
+    );
+    assert_eq!(
+        approver("zz-fix.example/outsider").as_deref(),
+        Some("zz-fix-editor")
+    );
+    assert_eq!(
+        approver("zz-fix.example/bulk").as_deref(),
+        Some("zz-fix-editor")
+    );
+    let editors: Vec<String> = editor_summaries(conn, EditorSort::Approved)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.login)
+        .collect();
+    assert!(editors.contains(&"zz-fix-editor".to_string()));
+    assert!(!editors.contains(&"zz-fix-bulker".to_string()));
 }
