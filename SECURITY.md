@@ -120,7 +120,10 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
   keyed by `SESSION_KEY`. It is `HttpOnly`, `SameSite=Lax`, and `Secure` over https. It expires
   after 30 days, and the user is re-read from the database on every request.
 - Logout sets `users.signed_out_at`, which voids every session of that user issued before it,
-  on all devices, including copied cookies.
+  on all devices, including copied cookies. A browser still holding such a cookie gets it
+  cleared on its next visit.
+- Visits without a session cookie don't reach the database, apart from the GitHub sign-in
+  callback. A cookie of an ended session is looked up once, then cleared.
 - The OAuth `state` parameter is checked against a private cookie.
 - `guard` in `src/main.rs` refuses cross-site writes (CSRF) via `Sec-Fetch-Site`, or `Origin`
   when that header is missing. It also sets CSP, HSTS, `X-Frame-Options: DENY`, `nosniff` and a

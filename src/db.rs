@@ -153,6 +153,11 @@ async fn connect(url: &str) -> Result<AsyncPgConnection, ConnectionError> {
 }
 
 pub async fn init(url: &str) -> Result<DbPool> {
+    migrate(url).await?;
+    pool(url).await
+}
+
+async fn migrate(url: &str) -> Result<()> {
     let conn = connect(url).await.context("connecting for migrations")?;
     // diesel_migrations is sync-only.
     let mut wrapper = AsyncConnectionWrapper::<AsyncPgConnection>::from(conn);
@@ -163,7 +168,10 @@ pub async fn init(url: &str) -> Result<DbPool> {
             .map_err(|e| anyhow::anyhow!("migration failed: {e}"))
     })
     .await??;
+    Ok(())
+}
 
+pub async fn pool(url: &str) -> Result<DbPool> {
     let mut manager_config = ManagerConfig::default();
     manager_config.custom_setup = Box::new(|url| connect(url).boxed());
     let manager =
@@ -392,11 +400,36 @@ pub async fn deactivate(pool: &DbPool, id: i32, by: i32) -> Result<Option<String
     .optional()?)
 }
 
+/// The test database's URL once it's migrated; None unless TWIX_TEST_DATABASE_URL is set.
+#[cfg(test)]
+pub async fn test_database_url() -> Option<String> {
+    static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    let url = std::env::var("TWIX_TEST_DATABASE_URL").ok()?;
+    // Tests run in parallel; migrating twice at once would race.
+    MIGRATED
+        .get_or_init(|| async { migrate(&url).await.expect("migrations") })
+        .await;
+    Some(url)
+}
+
 /// A pool that never connects, for tests that must be refused before reaching the database.
 #[cfg(test)]
 pub fn unconnected_pool() -> DbPool {
-    let manager =
-        AsyncDieselConnectionManager::<AsyncPgConnection>::new("postgres://127.0.0.1:1/none");
+    unconnected_pool_counting(Default::default())
+}
+
+/// Like [`unconnected_pool`], counting connection attempts in `tries`.
+#[cfg(test)]
+pub fn unconnected_pool_counting(tries: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> DbPool {
+    let mut config = ManagerConfig::default();
+    config.custom_setup = Box::new(move |_| {
+        tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::future::ready(Err(ConnectionError::BadConnection("unconnected".into()))).boxed()
+    });
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(
+        "postgres://127.0.0.1:1/none",
+        config,
+    );
     Pool::builder(manager)
         .wait_timeout(Some(Duration::from_millis(200)))
         .create_timeout(Some(Duration::from_millis(200)))

@@ -34,6 +34,11 @@ fn session_value(user_id: i32) -> String {
     format!("{user_id}.{}", chrono::Utc::now().timestamp())
 }
 
+/// Drops the session cookie, matching the path `cookie` sets.
+fn end_session(jar: PrivateCookieJar) -> PrivateCookieJar {
+    jar.remove(Cookie::build(SESSION_COOKIE).path("/"))
+}
+
 /// The session's user id and issue time, if the cookie is there and not expired.
 fn session(jar: &PrivateCookieJar) -> Option<db::Session> {
     let cookie = jar.get(SESSION_COOKIE)?;
@@ -98,10 +103,20 @@ pub async fn login_page(
     jar: PrivateCookieJar,
     Query(q): Query<LandingQuery>,
 ) -> Response {
-    let me = match (session(&jar), state.pool.get().await) {
-        (Some(s), Ok(mut conn)) => db::session_user(&mut conn, &s).await.ok().flatten(),
-        _ => None,
+    let looked_up = match session(&jar) {
+        Some(s) => match state.pool.get().await {
+            Ok(mut conn) => db::session_user(&mut conn, &s).await.ok(),
+            Err(_) => None,
+        },
+        None => None,
     };
+    // A session ended elsewhere: drop its cookie, or every visit would look it up again.
+    let jar = if matches!(looked_up, Some(None)) {
+        end_session(jar)
+    } else {
+        jar
+    };
+    let me = looked_up.flatten();
     let (mut app, mut fork, mut fork_needed) = (None, None, false);
     if let Some(me) = &me
         && let Ok(mut conn) = state.pool.get().await
@@ -130,7 +145,7 @@ pub async fn login_page(
         .iter()
         .map(|f| (f, app.as_ref().map(|d| d.missing(f.needs))))
         .collect();
-    page(LandingPage {
+    let page = page(LandingPage {
         me,
         app,
         checked_ago,
@@ -138,7 +153,8 @@ pub async fn login_page(
         fork,
         fresh,
         check_failed: q.check.as_deref() == Some("failed"),
-    })
+    });
+    (jar, page).into_response()
 }
 
 pub async fn start(
@@ -329,11 +345,7 @@ pub async fn logout(State(state): State<AppState>, jar: PrivateCookieJar) -> Res
             return AppError(e).into_response();
         }
     }
-    (
-        jar.remove(Cookie::build(SESSION_COOKIE).path("/")),
-        Redirect::to("/login"),
-    )
-        .into_response()
+    (end_session(jar), Redirect::to("/login")).into_response()
 }
 
 /// A signed-in user of any role. Read from the DB on every request, so deactivating someone
@@ -364,7 +376,8 @@ where
         };
         match user {
             Ok(Some(user)) => Ok(SignedIn(user)),
-            Ok(None) => Err(Redirect::to("/login").into_response()),
+            // Ended elsewhere: drop the cookie so later visits don't look it up again.
+            Ok(None) => Err((end_session(jar), Redirect::to("/login")).into_response()),
             Err(e) => Err(AppError(e).into_response()),
         }
     }

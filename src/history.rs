@@ -43,10 +43,19 @@ pub async fn mark_due(conn: &mut store::Conn) -> Result<()> {
     store::app_state_set(conn, DUE_KEY, &Utc::now().to_rfc3339()).await
 }
 
-/// Whether to start a scan now: a section PR merged after the last successful scan started, and
-/// the last try was before that merge or over an hour ago. Never before an admin's first scan:
-/// that one reads every PR, which isn't for the server token.
-pub async fn scan_due(conn: &mut store::Conn) -> Result<bool> {
+/// Whether a scan is owed after a section PR merge.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Due {
+    No,
+    /// The last try failed less than an hour ago: retry at this time.
+    Later(DateTime<Utc>),
+    Now,
+}
+
+/// A scan is due once a section PR merged after the last successful scan started; a failed try
+/// waits an hour, unless another merge came in since. Never before an admin's first scan: that
+/// one reads every PR, which isn't for the server token.
+pub async fn scan_due(conn: &mut store::Conn) -> Result<Due> {
     let due = store::app_state_get(conn, DUE_KEY).await?;
     let since = store::app_state_get(conn, SINCE_KEY).await?;
     let tried = store::app_state_get(conn, TRIED_KEY).await?;
@@ -63,15 +72,22 @@ pub async fn mark_tried(conn: &mut store::Conn) -> Result<()> {
     store::app_state_set(conn, TRIED_KEY, &Utc::now().to_rfc3339()).await
 }
 
-fn is_due(due: Option<&str>, since: Option<&str>, tried: Option<&str>, now: DateTime<Utc>) -> bool {
+fn is_due(due: Option<&str>, since: Option<&str>, tried: Option<&str>, now: DateTime<Utc>) -> Due {
     let at = |s: &str| DateTime::parse_from_rfc3339(s).ok();
     let (Some(due), Some(since)) = (due.and_then(at), since.and_then(at)) else {
-        return false;
+        return Due::No;
     };
-    since <= due
-        && tried
-            .and_then(at)
-            .is_none_or(|t| t < due || now - t.with_timezone(&Utc) > chrono::Duration::hours(1))
+    if since > due {
+        return Due::No;
+    }
+    let retry = tried
+        .and_then(at)
+        .filter(|t| *t >= due)
+        .map(|t| t.with_timezone(&Utc) + chrono::Duration::hours(1));
+    match retry {
+        Some(retry) if now <= retry => Due::Later(retry),
+        _ => Due::Now,
+    }
 }
 
 fn progress(state: &AppState, message: String) {
@@ -524,7 +540,7 @@ async fn graphql_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{Pr, PrState, credited, is_due, truncate};
+    use super::{Due, Pr, PrState, credited, is_due, truncate};
 
     #[test]
     fn a_prs_first_and_last_commits_come_once_each_in_order() {
@@ -553,25 +569,29 @@ mod tests {
         let (early, late) = ("2026-12-16T10:00:00Z", "2026-12-16T11:00:00Z");
         let now = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
         let at = now("2026-12-16T11:30:00Z");
-        assert!(!is_due(None, Some(early), None, at));
-        assert!(!is_due(Some(early), None, None, at));
-        assert!(is_due(Some(late), Some(early), None, at));
-        assert!(!is_due(Some(early), Some(late), None, at));
+        assert_eq!(is_due(None, Some(early), None, at), Due::No);
+        assert_eq!(is_due(Some(early), None, None, at), Due::No);
+        assert_eq!(is_due(Some(late), Some(early), None, at), Due::Now);
+        assert_eq!(is_due(Some(early), Some(late), None, at), Due::No);
         // A failed try waits an hour, unless another merge came in since.
         let tried = "2026-12-16T11:10:00Z";
-        assert!(!is_due(Some(late), Some(early), Some(tried), at));
-        assert!(is_due(
-            Some(late),
-            Some(early),
-            Some(tried),
-            now("2026-12-16T12:11:00Z")
-        ));
-        assert!(is_due(
-            Some("2026-12-16T11:20:00Z"),
-            Some(early),
-            Some(tried),
-            at
-        ));
+        assert_eq!(
+            is_due(Some(late), Some(early), Some(tried), at),
+            Due::Later(now("2026-12-16T12:10:00Z"))
+        );
+        assert_eq!(
+            is_due(
+                Some(late),
+                Some(early),
+                Some(tried),
+                now("2026-12-16T12:11:00Z")
+            ),
+            Due::Now
+        );
+        assert_eq!(
+            is_due(Some("2026-12-16T11:20:00Z"), Some(early), Some(tried), at),
+            Due::Now
+        );
     }
 
     #[test]
