@@ -10,6 +10,16 @@ See [How it works](https://twix.rustunit.com/community/guide) in the app (sign-i
 the weekly flow, what the labels mean, credit rules, data model and infra.
 [SECURITY.md](SECURITY.md) covers what twix does with your GitHub account and how to report a vulnerability.
 
+## Section PR from your fork
+
+Until the GitHub App can write to the TWIR repo, editors open the section PR from their own fork:
+
+1. [Fork rust-lang/this-week-in-rust](https://github.com/rust-lang/this-week-in-rust/fork) under
+   your account and keep the name `this-week-in-rust`.
+2. [Install the app](https://github.com/apps/this-week-in-x/installations/new) on your account,
+   with **Only select repositories** and just that fork.
+3. Sign in to twix again (or press **Check now** on the home page): it shows "via your fork ✓".
+
 ## Stack
 
 Rust (axum, diesel, askama) · Neon Postgres · Docker on k3s, deployed by GitHub Actions on push to `master`.
