@@ -19,6 +19,9 @@ use crate::{
 
 const KEY: &str = "github_app";
 
+/// Where an editor installs the app, e.g. on their own fork for the section PR.
+pub const INSTALL_URL: &str = "https://github.com/apps/this-week-in-x/installations/new";
+
 /// The last check's findings, stored as JSON in app_state.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Diagnosis {
