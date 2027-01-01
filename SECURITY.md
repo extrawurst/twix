@@ -174,10 +174,10 @@ links nobody voted on to the PR's author, as for any editor's batch PR.
   timings per route pattern (unknown paths are all `unmatched`), no names or links, and reading
   them never touches the database. An unparsable `METRICS_PORT` stops startup.
 - CD (`.github/workflows/cd.yml`) runs on pushes to `master` and manual dispatch, never on pull
-  requests. `KUBE_CONFIG` lives in the `production` environment, which the repo settings limit
-  to `master`. Third-party actions in the deploy job are pinned to commits. The kubeconfig is
-  written only after the image is built and pushed, and removed afterwards. CI on pull requests
-  runs with `contents: read` and no secrets.
+  requests, in the `production` environment, which the repo settings limit to `master`. It only
+  pushes the image and has no access to the cluster: Argo CD deploys whatever `:stable` points
+  to. Third-party actions in the deploy job are pinned to commits. CI on pull requests runs with
+  `contents: read` and no secrets.
 
 ## Where to start reading
 
